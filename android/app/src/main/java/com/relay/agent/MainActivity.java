@@ -37,7 +37,7 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
-    protected void onResume() {
+    public void onResume() {
         super.onResume();
         // 服务若被 ROM 杀掉，回到前台时再拉一次
         startKeepAliveService();
