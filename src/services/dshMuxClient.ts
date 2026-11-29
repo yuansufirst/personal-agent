@@ -1206,10 +1206,12 @@ function collectSessionSummaries(node: unknown, out: Map<string, RemoteSessionSu
       (typeof obj.summary === 'string' && obj.summary.trim()) ||
       (typeof obj.preview === 'string' && obj.preview.trim()) ||
       `会话 ${candidateId.slice(0, 8)}`;
+    // 服务端标题/预览可能是从带注入块的首条 user 消息里截出来的，先剥干净再截断
+    const cleanTitle = stripAutoInjectedHeaders(titleRaw) || `会话 ${candidateId.slice(0, 8)}`;
     const ts = obj.updatedAt ?? obj.lastActiveAt ?? obj.lastMessageAt ?? obj.createdAt;
     out.set(candidateId, {
       sessionId: candidateId,
-      title: titleRaw.slice(0, 48),
+      title: cleanTitle.slice(0, 48),
       updatedAt: formatShortTime(ts),
       preview: typeof obj.preview === 'string' ? obj.preview : undefined,
     });
@@ -1317,21 +1319,35 @@ export async function listDshSessions(config: ConnectionConfig): Promise<RemoteS
   return Array.from(found.values());
 }
 
+/**
+ * 剥掉客户端自动注入的隐藏前缀（App 状态同步头 / 设备情境块）。
+ *
+ * 真实消息的顺序是「App 状态头 → 情境块 → 正文」：先剥 App 头，情境块才露到开头，
+ * 所以这里必须循环剥到文本稳定，而不是每个正则只从开头匹配一次。
+ * 情境块靠成对标签定界（可出现在任意位置），不依赖 `\n---\n` 分隔，避免把正文当分隔符吃掉。
+ */
 export function stripAutoInjectedHeaders(text: string): string {
+  const headerRes = [
+    // App 状态同步头：多行快照，以注入器统一追加的 --- 行结束
+    /^\[Relay App 自动状态同步[^\]]*\][\s\S]*?\n---\n/i,
+    // 历史版本的设备上下文头（同样以 --- 结束）
+    /^\[(?:设备实时上下文|手机实时上下文|Relay 设备上下文)[^\]]*\][\s\S]*?\n---\n/i,
+  ];
+  // 情境块：[手机实时情境] … [/手机实时情境]，成对出现，整段去掉（位置不限，允许重复出现）
+  const ctxBlockRe =
+    /\[(?:手机|设备)?实时(?:情境|上下文)\][\s\S]*?\[\/(?:手机|设备)?实时(?:情境|上下文)\][ \t]*\n*/gi;
+
   let out = text;
-  // 手机端注入的实时情境块：[手机实时情境] ... [/手机实时情境]，成对出现，直接整段去掉
-  const ctxBlockRe = /^\[(?:手机|设备)?实时(?:情境|上下文)\][\s\S]*?\[\/(?:手机|设备)?实时(?:情境|上下文)\]\s*/i;
-  if (ctxBlockRe.test(out)) {
-    out = out.replace(ctxBlockRe, '');
-  }
-  // Strip hidden auto-prepended Relay App state sync and device context headers
-  const appHeaderRe = /^\[Relay App 自动状态同步[^\]]*\][\s\S]*?\n---\n/i;
-  if (appHeaderRe.test(out)) {
-    out = out.replace(appHeaderRe, '');
-  }
-  const devHeaderRe = /^\[(?:设备实时上下文|手机实时上下文|Relay 设备上下文)[^\]]*\][\s\S]*?\n---\n/i;
-  if (devHeaderRe.test(out)) {
-    out = out.replace(devHeaderRe, '');
+  for (let guard = 0; guard < 8; guard += 1) {
+    // 允许前面有空行/空白，`^` 锚点才有机会命中
+    const trimmed = out.replace(/^\s+/, '');
+    let next = trimmed;
+    for (const re of headerRes) {
+      next = next.replace(re, '');
+    }
+    next = next.replace(ctxBlockRe, '');
+    if (next === trimmed) break;
+    out = next;
   }
   return out.trim();
 }
@@ -1808,11 +1824,16 @@ function messageFingerprintKey(m: ChatMessage): string {
 
 /** 同一轮/同一句话的本地气泡与快照合并：保留本地元数据，文本取更完整的一方。 */
 function mergeChatMessage(existing: ChatMessage, incoming: ChatMessage): ChatMessage {
+  // 快照里的 user 文本可能带着注入的 App 状态头/情境块；不先剥掉，它会因为「更长」而覆盖干净的本地气泡。
+  const existingContent =
+    existing.role === 'user' ? stripAutoInjectedHeaders(existing.content) : existing.content;
+  const incomingContent =
+    incoming.role === 'user' ? stripAutoInjectedHeaders(incoming.content) : incoming.content;
   return {
     ...existing,
     ...incoming,
     id: existing.id || incoming.id,
-    content: incoming.content.length >= existing.content.length ? incoming.content : existing.content,
+    content: incomingContent.length >= existingContent.length ? incomingContent : existingContent,
     attachments: incoming.attachments?.length ? incoming.attachments : existing.attachments,
     cards: incoming.cards?.length ? incoming.cards : existing.cards,
     thinking: incoming.thinking || existing.thinking,

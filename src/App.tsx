@@ -1218,7 +1218,9 @@ export default function App() {
                   messages: hist,
                   historyLoaded: true,
                   title:
-                    hist.find((m) => m.role === 'user')?.content.slice(0, 22) || created.title,
+                    stripAutoInjectedHeaders(
+                      hist.find((m) => m.role === 'user')?.content ?? ''
+                    ).slice(0, 22) || created.title,
                 }
               : s
           )
