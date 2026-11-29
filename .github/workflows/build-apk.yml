@@ -41,8 +41,22 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew clean assembleDebug
+          set +e
+          ./gradlew clean assembleDebug > ../build.log 2>&1
+          rc=$?
+          tail -80 ../build.log || true
+          if [ $rc -ne 0 ]; then exit $rc; fi
           cp app/build/outputs/apk/debug/app-debug.apk ../Relay-android.apk
+
+      - name: Publish build log when it fails
+        if: failure()
+        uses: softprops/action-gh-release@v2
+        continue-on-error: true
+        with:
+          tag_name: build-log
+          name: Relay build log
+          body: 构建失败时的 gradle 日志
+          files: build.log
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
