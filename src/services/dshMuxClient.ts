@@ -1569,6 +1569,19 @@ function latestTurnIdFromRecords(raw: unknown): number {
  * 快照 `assistantStream.activeAttempt.stream` 是服务端为 Web 客户端保留的
  * 「当前进行中回合」的增量文本；重连时它才是补齐正在流式输出内容的正解。
  */
+/** 快照 records 里最后一个回合标记：start 表示回合还没结束，end 表示已收尾。 */
+function lastTurnMarkerFromRecords(raw: unknown): 'start' | 'end' | undefined {
+  let marker: 'start' | 'end' | undefined;
+  for (const record of readFollowRecords(raw)) {
+    const rec = record as Record<string, unknown> | null;
+    if (!rec) continue;
+    const ev = ((rec.event as FollowRecordEvent) ?? (rec as FollowRecordEvent)) || null;
+    if (ev?.type === 'turn/start') marker = 'start';
+    else if (ev?.type === 'turn/end') marker = 'end';
+  }
+  return marker;
+}
+
 export function textFromAssistantStreamBaseline(
   raw: unknown
 ): { text: string; turnId?: number } | null {
@@ -1942,11 +1955,11 @@ export function mergeHistoryLists(
 }
 
 /** 轻量探活/恢复用：读一次被动状态（单个 HTTP 请求，不常驻）。 */
-async function fetchDshSessionState(
+export async function fetchDshSessionState(
   config: ConnectionConfig,
   sessionId: string,
   timeoutMs = 8000
-): Promise<{ running: boolean; active: boolean; cursor: number } | null> {
+): Promise<{ running: boolean; active: boolean; cursor: number; queueLength: number } | null> {
   try {
     const res = await callDshHttpUnary(
       config,
@@ -1961,10 +1974,12 @@ async function fetchDshSessionState(
       obj.value && typeof obj.value === 'object' ? (obj.value as Record<string, unknown>) : obj;
     const rawCursor = value.cursor;
     const cursor = typeof rawCursor === 'number' ? rawCursor : Number(rawCursor ?? 0);
+    const queue = Array.isArray(value.queue) ? value.queue.length : 0;
     return {
       running: Boolean(value.running),
       active: Boolean(value.active),
       cursor: Number.isFinite(cursor) ? cursor : 0,
+      queueLength: queue,
     };
   } catch {
     return null;
@@ -2079,6 +2094,162 @@ export async function loadDshSessionHistory(
   }
 
   return [];
+}
+
+export interface DshLiveFollowUpdate {
+  turnId?: number;
+  /** 本轮当前已累计的文本（含快照恢复的基线） */
+  liveText?: string;
+  done?: boolean;
+}
+
+/**
+ * 一次性接续一个正在运行的回合：把后续增量接到界面上，收到 turn/end 就结束。
+ * 用于 App 被后台冻结/重载后，重新把「还在跑的那一轮」接回会话。
+ * 不做轮询，也不重放历史；历史与最终内容由随后的 sync 负责。
+ */
+export function followDshSessionLive(
+  config: ConnectionConfig,
+  sessionId: string,
+  onUpdate: (update: DshLiveFollowUpdate) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const cleanId = sessionId.trim();
+  const wsUrl = buildDshWsUrl(config.serverUrl, config.wsEndpoint);
+  if (!cleanId || !wsUrl) return Promise.resolve();
+
+  return new Promise((resolve, reject) => {
+    let ws: DshWebSocketLike | null = null;
+    let mux: SingleTurnMuxHelper | null = null;
+    let streamId = '';
+    let settled = false;
+    let currentTurn: number | undefined;
+    let accumulated = '';
+    let connectTimer = 0;
+    let endGraceTimer = 0;
+
+    const watchdog = window.setTimeout(() => {
+      onUpdate({ done: true });
+      finish();
+    }, 20 * 60_000);
+
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(connectTimer);
+      window.clearTimeout(watchdog);
+      window.clearTimeout(endGraceTimer);
+      try {
+        if (mux && streamId) mux.cancelStream(streamId);
+      } catch {
+        // ignore
+      }
+      try {
+        ws?.close(1000, 'live-follow-done');
+      } catch {
+        // ignore
+      }
+      if (err) reject(err);
+      else resolve();
+    };
+
+    if (signal) {
+      if (signal.aborted) {
+        finish();
+        return;
+      }
+      signal.addEventListener('abort', () => finish(), { once: true });
+    }
+
+    connectTimer = window.setTimeout(
+      () => finish(new Error('接续回合超时：WebSocket 未连上')),
+      12000
+    );
+
+    try {
+      ws = createDshWebSocket(wsUrl);
+    } catch (err) {
+      finish(err instanceof Error ? err : new Error(String(err)));
+      return;
+    }
+
+    ws.onopen = () => {
+      if (settled || !ws) return;
+      window.clearTimeout(connectTimer);
+      mux = new SingleTurnMuxHelper(ws);
+      streamId = mux.openStream(
+        'session/follow',
+        {
+          request: {
+            address: { kind: 'session', sessionId: cleanId },
+            assistantStream: true,
+          },
+        },
+        {
+          onItem: (item) => {
+            if (settled) return;
+            for (const info of extractFollowEvents(item, config.serverUrl, cleanId)) {
+              if (info.isSnapshot) {
+                // 快照里的 assistantStream 是正在跑这一轮的已累计文本，用它接上
+                const baseline = textFromAssistantStreamBaseline(item);
+                if (baseline) {
+                  if (typeof baseline.turnId === 'number') currentTurn = baseline.turnId;
+                  if (baseline.text) accumulated = baseline.text;
+                  onUpdate({ turnId: currentTurn, liveText: accumulated || undefined, done: false });
+                  continue;
+                }
+                // 没有进行中的 attempt：可能回合刚好结束，也可能刚排队还没 turn/start。
+                // 给一个短窗口等 turn/start；窗口内没动静就收尾，交给快照同步取最终内容。
+                if (lastTurnMarkerFromRecords(item) !== 'start') {
+                  window.clearTimeout(endGraceTimer);
+                  endGraceTimer = window.setTimeout(() => {
+                    onUpdate({ turnId: currentTurn, liveText: accumulated || undefined, done: true });
+                    finish();
+                  }, 12000);
+                }
+                continue;
+              }
+              if (typeof info.turnStart === 'number') {
+                currentTurn = info.turnStart;
+                window.clearTimeout(endGraceTimer);
+              }
+              if (info.delta) {
+                window.clearTimeout(endGraceTimer);
+                accumulated += info.delta;
+                onUpdate({ turnId: currentTurn, liveText: accumulated, done: false });
+                continue;
+              }
+              if (info.fullText && info.fullText.length >= accumulated.length) {
+                accumulated = info.fullText;
+                onUpdate({ turnId: currentTurn, liveText: accumulated, done: false });
+              }
+              if (info.error) {
+                finish(new Error(info.error));
+                return;
+              }
+              if (info.done || info.idleSignal) {
+                onUpdate({ turnId: currentTurn, liveText: accumulated || undefined, done: true });
+                finish();
+                return;
+              }
+            }
+          },
+          onEnd: () => {
+            onUpdate({ turnId: currentTurn, liveText: accumulated || undefined, done: true });
+            finish();
+          },
+          onError: (msg) => finish(new Error(`接续回合失败：${msg}`)),
+        }
+      );
+    };
+
+    ws.onerror = () => finish(new Error('接续回合的 WebSocket 出错'));
+    ws.onclose = () => {
+      if (settled) return;
+      onUpdate({ turnId: currentTurn, liveText: accumulated || undefined, done: true });
+      finish();
+    };
+  });
 }
 
 export interface StreamDshOptions {

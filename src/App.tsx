@@ -43,6 +43,8 @@ import type {
 import { streamAgentReply } from './services/agentClient';
 import { buildFiveCardsShowcase } from './services/cardProtocol';
 import {
+  fetchDshSessionState,
+  followDshSessionLive,
   listDshSessions,
   loadDshSessionHistory,
   mergeHistoryLists,
@@ -859,7 +861,10 @@ export default function App() {
   useEffect(() => {
     if (config.mode === 'dsh-bridge' && !didInitFetchRef.current) {
       didInitFetchRef.current = true;
-      void handleRefreshSessions(true);
+      void handleRefreshSessions(true).then(() => {
+        // 冷启动/进程被杀重开后，如果服务端还有回合在跑，也要把它接回会话
+        void resumeCatchUpRef.current();
+      });
     }
   }, [config.mode, handleRefreshSessions]);
 
@@ -1019,6 +1024,122 @@ export default function App() {
     }
   };
 
+  // 锁屏/后台期间若回合仍在跑，App 里的流可能已经被系统掐断。
+  // 回到前台时用一条一次性 follow 把「还在跑的这一轮」接回会话，收到 turn/end 即停；
+  // 不轮询、不重放历史，最终内容交给随后的快照同步。
+  const liveFollowAbortRef = useRef<AbortController | null>(null);
+  const liveFollowSidRef = useRef('');
+  const liveFollowRetryRef = useRef(0);
+  const resumeCatchUpRef = useRef<() => Promise<void>>(async () => {});
+
+  const startLiveFollowForSession = (sid: string) => {
+    if (liveFollowAbortRef.current && liveFollowSidRef.current === sid) return;
+    if (liveFollowSidRef.current !== sid) {
+      liveFollowRetryRef.current = 0;
+      liveFollowSidRef.current = sid;
+    }
+    liveFollowAbortRef.current?.abort();
+    const controller = new AbortController();
+    liveFollowAbortRef.current = controller;
+    liveFollowSidRef.current = sid;
+    const bubbleId = `live-${Date.now()}`;
+    void followDshSessionLive(
+      config,
+      sid,
+      (update) => {
+        if (controller.signal.aborted) return;
+        if (update.liveText === undefined || typeof update.turnId !== 'number') {
+          if (!update.done) return;
+        }
+        setSessions((prev) =>
+          prev.map((s) => {
+            if (s.id !== sid && (s.remoteSessionId || '').trim() !== sid) return s;
+            let messages = s.messages;
+            if (update.liveText !== undefined && typeof update.turnId === 'number') {
+              const byTurn = messages.findIndex(
+                (m) => m.role === 'assistant' && m.turnId === update.turnId
+              );
+              const byBubble = messages.findIndex(
+                (m) => m.role === 'assistant' && m.id === bubbleId
+              );
+              const idx = byTurn >= 0 ? byTurn : byBubble;
+              if (idx >= 0) {
+                messages = messages.map((m, i) =>
+                  i === idx
+                    ? {
+                        ...m,
+                        content:
+                          update.liveText!.length >= m.content.length ? update.liveText! : m.content,
+                        turnId: m.turnId ?? update.turnId,
+                        streaming: !update.done,
+                      }
+                    : m
+                );
+              } else {
+                messages = [
+                  ...messages,
+                  {
+                    id: bubbleId,
+                    role: 'assistant',
+                    content: update.liveText!,
+                    timestamp: nowTimeString(),
+                    turnId: update.turnId,
+                    streaming: !update.done,
+                  },
+                ];
+              }
+            }
+            return { ...s, messages, updatedAt: nowTimeString() };
+          })
+        );
+        if (update.done) {
+          liveFollowAbortRef.current = null;
+          // 结束后补一次快照：拿最终文本/卡片并把 streaming 落下来
+          void syncOnResumeRef.current(true);
+        }
+      },
+      controller.signal
+    ).catch(() => {
+      if (controller.signal.aborted) return;
+      liveFollowAbortRef.current = null;
+      void (async () => {
+        // 连接失败时只重试一次；仍失败就退回一次快照同步，不做轮询
+        const state = liveFollowRetryRef.current < 1 ? await fetchDshSessionState(config, sid) : null;
+        if (state && (state.running || state.queueLength > 0)) {
+          liveFollowRetryRef.current += 1;
+          startLiveFollowForSession(sid);
+          return;
+        }
+        void syncOnResumeRef.current(true);
+      })();
+    });
+  };
+
+  const resumeCatchUp = async () => {
+    if (config.mode !== 'dsh-bridge') return;
+    if (isStreaming) {
+      resumeSyncPendingRef.current = true;
+      return;
+    }
+    const sid = ((activeSession && activeSession.remoteSessionId) || config.sessionId || '').trim();
+    if (!sid) return;
+    const state = await fetchDshSessionState(config, sid);
+    if (state && (state.running || state.queueLength > 0)) {
+      startLiveFollowForSession(sid);
+      return;
+    }
+    await syncOnResumeRef.current(true);
+  };
+  resumeCatchUpRef.current = resumeCatchUp;
+
+  useEffect(
+    () => () => {
+      liveFollowAbortRef.current?.abort();
+      liveFollowAbortRef.current = null;
+    },
+    []
+  );
+
   // 回到前台时静默补同步当前会话：锁屏/后台期间 WebSocket 可能被系统掐断，
   // 重连只保证后续增量，回到前台补一次快照最稳。
   const syncOnResumeRef = useRef<(quiet?: boolean) => Promise<void>>(async () => {});
@@ -1039,7 +1160,7 @@ export default function App() {
       const now = Date.now();
       if (now - lastRun < 3000) return;
       lastRun = now;
-      void syncOnResumeRef.current(true);
+      void resumeCatchUpRef.current();
     };
     document.addEventListener('visibilitychange', run);
     window.addEventListener('focus', run);
@@ -1052,7 +1173,7 @@ export default function App() {
   useEffect(() => {
     if (isStreaming || !resumeSyncPendingRef.current) return;
     resumeSyncPendingRef.current = false;
-    void syncOnResumeRef.current(true);
+    void resumeCatchUpRef.current();
   }, [isStreaming]);
 
   const handleBindSessionId = async (remoteSessionId: string) => {
@@ -1131,6 +1252,10 @@ export default function App() {
   };
 
   const handleSendMessage = async (text: string, attachments?: ChatAttachment[]) => {
+    // 新回合开始，先停掉锁屏恢复用的一次性接续流，避免同一轮两个更新源
+    liveFollowAbortRef.current?.abort();
+    liveFollowAbortRef.current = null;
+    liveFollowRetryRef.current = 0;
     if (isStreaming && abortRef.current) {
       abortRef.current.abort();
     }
