@@ -1361,6 +1361,115 @@ function inspectSnapshotStatus(raw: unknown, depth = 0): 'idle' | 'busy' | 'unkn
   return 'unknown';
 }
 
+
+/**
+ * `session/follow` 的首帧快照里带着 records（事件流水），
+ * 这是当前 dsh 版本唯一能拿到历史/当前回复的入口。
+ * 旧版本 App 只解析 messages/entries，导致「重连后卡住」「同步历史为空」。
+ */
+interface FollowRecordEvent {
+  type?: string;
+  time?: number;
+  data?: {
+    turn?: number;
+    step?: number;
+    message?: {
+      role?: string;
+      content?: Array<{ type?: string; text?: string }>;
+    };
+  };
+}
+
+function readFollowRecords(raw: unknown): unknown[] {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+  if (!obj) return [];
+  const direct = obj.records;
+  if (Array.isArray(direct)) return direct;
+  const value = obj.value;
+  if (value && typeof value === 'object' && Array.isArray((value as Record<string, unknown>).records)) {
+    return (value as Record<string, unknown>).records as unknown[];
+  }
+  return [];
+}
+
+function assistantTextFromEvent(ev: FollowRecordEvent | null | undefined): string {
+  const blocks = ev?.data?.message?.content;
+  if (!Array.isArray(blocks)) return '';
+  return blocks
+    .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
+    .map((b) => (b.text as string).trim())
+    .filter(Boolean)
+    .join('\n')
+    .trim();
+}
+
+/** 把 records 里的 assistant/message 按 turn 归并成历史消息。 */
+function extractMessagesFromFollowRecords(
+  raw: unknown,
+  serverUrl?: string,
+  sessionId?: string
+): ChatMessage[] {
+  const records = readFollowRecords(raw);
+  if (records.length === 0) return [];
+  const out: ChatMessage[] = [];
+  let current: { turn?: number; text: string; ts?: number } | null = null;
+
+  const flush = () => {
+    if (!current) return;
+    const text = current.text.trim();
+    if (text) {
+      const parsed = extractRelayCards(text);
+      out.push({
+        id: `hist-rec-${sessionId || 'session'}-${out.length}-${current.turn ?? 0}`,
+        role: 'assistant',
+        content: parsed.cleanText || text,
+        cards: parsed.cards.length > 0 ? parsed.cards : undefined,
+        timestamp: formatShortTime(current.ts),
+      });
+    }
+    current = null;
+  };
+
+  for (const record of records) {
+    const rec = record as Record<string, unknown> | null;
+    if (!rec) continue;
+    const ev = ((rec.event as FollowRecordEvent) ?? (rec as FollowRecordEvent)) || null;
+    const type = ev?.type || '';
+    if (type === 'turn/start' || type === 'turn/end') {
+      flush();
+      continue;
+    }
+    if (type !== 'assistant/message') continue;
+    const text = assistantTextFromEvent(ev);
+    if (!text) continue;
+    const turn = ev?.data?.turn;
+    if (!current || current.turn !== turn) {
+      flush();
+      current = { turn, text, ts: ev?.time };
+    } else {
+      current.text = current.text ? `${current.text}\n${text}` : text;
+      if (ev?.time) current.ts = ev.time;
+    }
+  }
+  flush();
+  return out;
+}
+
+/** 从快照 records 里取最后一段 assistant 文本（重连时用来补回已收到的内容）。 */
+function lastAssistantTextFromRecords(raw: unknown): string {
+  const records = readFollowRecords(raw);
+  let text = '';
+  for (const record of records) {
+    const rec = record as Record<string, unknown> | null;
+    if (!rec) continue;
+    const ev = ((rec.event as FollowRecordEvent) ?? (rec as FollowRecordEvent)) || null;
+    if (ev?.type !== 'assistant/message') continue;
+    const piece = assistantTextFromEvent(ev);
+    if (piece) text = text ? `${text}\n${piece}` : piece;
+  }
+  return text;
+}
+
 function extractHistoryMessagesFromSnapshot(
   raw: unknown,
   serverUrl?: string,
@@ -1592,7 +1701,10 @@ export async function loadDshSessionHistory(
           },
           {
             onItem: (item) => {
-              const msgs = extractHistoryMessagesFromSnapshot(item, config.serverUrl, cleanId);
+              const msgs = [
+                ...extractMessagesFromFollowRecords(item, config.serverUrl, cleanId),
+                ...extractHistoryMessagesFromSnapshot(item, config.serverUrl, cleanId),
+              ];
               if (msgs.length > 0) {
                 collected = mergeHistoryLists(collected, msgs);
                 window.clearTimeout(settleDebounce);
@@ -2604,6 +2716,13 @@ export function streamDshMuxReply(
                   name: '已自动重连，继续接收回复',
                   status: 'done',
                 });
+                emitUpdate(false);
+              }
+            }
+            if (isReconnect) {
+              const recovered = lastAssistantTextFromRecords(item);
+              if (recovered && recovered.length > accumulated.length) {
+                accumulated = recovered;
                 emitUpdate(false);
               }
             }
