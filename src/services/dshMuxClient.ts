@@ -1490,7 +1490,7 @@ function extractMessagesFromFollowRecords(
   return out;
 }
 
-/** 从快照 records 里取最后一段 assistant 文本（重连时用来补回已收到的内容）。 */
+/** 只取「最后一个回合」的 assistant 文本，避免重连时把整段历史当成当前回复。 */
 function lastAssistantTextFromRecords(raw: unknown): string {
   const records = readFollowRecords(raw);
   let text = '';
@@ -1498,7 +1498,12 @@ function lastAssistantTextFromRecords(raw: unknown): string {
     const rec = record as Record<string, unknown> | null;
     if (!rec) continue;
     const ev = ((rec.event as FollowRecordEvent) ?? (rec as FollowRecordEvent)) || null;
-    if (ev?.type !== 'assistant/message') continue;
+    if (!ev) continue;
+    if (ev.type === 'turn/start') {
+      text = '';
+      continue;
+    }
+    if (ev.type !== 'assistant/message') continue;
     const piece = assistantTextFromEvent(ev);
     if (piece) text = text ? `${text}\n${piece}` : piece;
   }
