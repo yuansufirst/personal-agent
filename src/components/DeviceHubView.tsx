@@ -31,6 +31,7 @@ import {
   getDevicePermissions,
   getDeviceRecentSms,
   getDeviceStatusSnapshot,
+  getNativeWatchDiagnostics,
   hasNativeDeviceBridge,
   listDeviceFolderFiles,
   openDeviceNotificationSettings,
@@ -38,6 +39,7 @@ import {
   readDeviceClipboard,
   readDeviceFileText,
   requestDevicePermission,
+  runNativeWatchCheck,
   sendLocalDeviceNotification,
   setDeviceAlarm,
   setDeviceTimer,
@@ -49,6 +51,7 @@ import {
   type DevicePermissionStatus,
   type DeviceSmsItem,
   type DeviceStatusSnapshot,
+  type NativeWatchDiagnostics,
 } from '../services/deviceBridge';
 
 interface DeviceHubViewProps {
@@ -109,6 +112,8 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
   const [eventTime, setEventTime] = useState('15:00');
   const [loadingKey, setLoadingKey] = useState<string | null>(null);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
+  const [watchDiag, setWatchDiag] = useState<NativeWatchDiagnostics | null>(null);
+  const [watchBusy, setWatchBusy] = useState(false);
 
   const refreshOverview = useCallback(async () => {
     setLoadingKey('overview');
@@ -131,6 +136,42 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
   useEffect(() => {
     void refreshOverview();
   }, [refreshOverview]);
+
+  const handleRefreshWatchDiag = useCallback(
+    async (runCheck = false) => {
+      if (!isNative) return;
+      setWatchBusy(true);
+      try {
+        const res = runCheck ? await runNativeWatchCheck() : await getNativeWatchDiagnostics();
+        if (res) setWatchDiag(res);
+        else onShowToast('当前 APK 还不支持后台诊断，请安装最新版本');
+      } finally {
+        setWatchBusy(false);
+      }
+    },
+    [isNative, onShowToast]
+  );
+
+  const handleCopyWatchLog = useCallback(async () => {
+    const diag = watchDiag ?? (await getNativeWatchDiagnostics());
+    if (!diag) {
+      onShowToast('暂无后台诊断日志，请先点「立即自检」');
+      return;
+    }
+    setWatchDiag(diag);
+    const text = [
+      'Relay 后台诊断',
+      `生成时间: ${new Date(diag.nowMs).toLocaleString()}`,
+      `目标: ${diag.enabled ? '已注册' : '未注册'}`,
+      `URL: ${diag.url || '(空)'}`,
+      `会话: ${diag.sessionId || '(空)'}`,
+      `通知权限: ${diag.notificationsAllowed ? '允许' : '拒绝'}`,
+      '',
+      diag.log || '(还没有 tick 日志)',
+    ].join('\n');
+    await writeDeviceClipboard(text, 'Relay 后台诊断');
+    onShowToast('后台诊断日志已复制，可直接粘贴发回');
+  }, [watchDiag, onShowToast]);
 
   const handleRequestPerm = async (cap: DeviceCapabilityKey) => {
     setLoadingKey(cap);
@@ -770,6 +811,49 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
                 : '开启系统「通知使用权」后，即可像 Today 一样自动捕捉重要微信/航班/快递通知。'}
             </div>
           )}
+
+          <div className="rounded-2xl border border-dashed border-stone-200 bg-white/60 px-3.5 py-3 dark:border-zinc-800 dark:bg-[#12141A]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-[11px] font-semibold text-zinc-600 dark:text-zinc-300">
+                后台通知诊断
+              </div>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={!isNative || watchBusy}
+                  onClick={() => void handleRefreshWatchDiag(true)}
+                  className="min-h-[30px] rounded-xl border border-stone-200 bg-white px-2.5 text-[11px] font-medium text-zinc-700 hover:bg-stone-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-[#181A20] dark:text-zinc-200"
+                >
+                  {watchBusy ? '自检中…' : '立即自检'}
+                </button>
+                <button
+                  type="button"
+                  disabled={!isNative}
+                  onClick={() => void handleCopyWatchLog()}
+                  className="inline-flex min-h-[30px] items-center gap-1 rounded-xl bg-zinc-950 px-2.5 text-[11px] font-medium text-white hover:bg-zinc-800 dark:bg-[#1B6EF3]"
+                >
+                  <Copy className="h-3 w-3" />
+                  复制日志
+                </button>
+              </div>
+            </div>
+            <div className="mt-1.5 text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+              {watchDiag
+                ? `${watchDiag.enabled ? '目标已注册' : '目标未注册'} · 服务${
+                    watchDiag.serviceRunning ? '运行中' : '未运行'
+                  } · 通知${watchDiag.notificationsAllowed ? '允许' : '被拒绝'} · 最近检查 ${new Date(
+                    watchDiag.nowMs
+                  ).toLocaleTimeString()}`
+                : isNative
+                  ? '锁屏后收不到回复时，点「立即自检」再复现一次，把日志发我定位。'
+                  : '后台通知诊断只在 Android APK 内生效。'}
+            </div>
+            {watchDiag?.log ? (
+              <pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap rounded-xl bg-stone-100/80 p-2 text-[10px] leading-relaxed text-zinc-600 dark:bg-zinc-900 dark:text-zinc-400">
+                {watchDiag.log.split('\n').slice(-6).join('\n')}
+              </pre>
+            ) : null}
+          </div>
         </div>
 
         {/* 5. SMS Inbox */}

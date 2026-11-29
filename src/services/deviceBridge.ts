@@ -18,6 +18,16 @@ export interface DevicePermissionStatus {
   folderLabel?: string;
 }
 
+export interface NativeWatchDiagnostics {
+  enabled: boolean;
+  url: string;
+  sessionId: string;
+  notificationsAllowed: boolean;
+  serviceRunning: boolean;
+  log: string;
+  nowMs: number;
+}
+
 export interface DeviceStatusSnapshot {
   timestampMs: number;
   isoTime: string;
@@ -166,6 +176,10 @@ interface NativeDeviceBridgePlugin {
     sessionId: string;
   }): Promise<{ ok: boolean; enabled?: boolean }>;
   clearWatchTarget(): Promise<{ ok: boolean }>;
+  getWatchDiagnostics(): Promise<NativeWatchDiagnostics>;
+  runWatchCheck(): Promise<NativeWatchDiagnostics & { running: boolean }>;
+  holdAwake(): Promise<{ ok: boolean }>;
+  releaseAwake(): Promise<{ ok: boolean }>;
 }
 
 const NativeDeviceBridge = registerPlugin<NativeDeviceBridgePlugin>('DeviceBridge');
@@ -532,6 +546,53 @@ export async function clearNativeWatchTarget(): Promise<void> {
     await NativeDeviceBridge.clearWatchTarget();
   } catch {
     // ignore on older APKs
+  }
+}
+
+/** 后台通知自检：目标、通知权限、每次 tick 的落盘日志。 */
+export async function getNativeWatchDiagnostics(): Promise<NativeWatchDiagnostics | null> {
+  if (!hasNativeDeviceBridge()) return null;
+  try {
+    return await NativeDeviceBridge.getWatchDiagnostics();
+  } catch {
+    return null;
+  }
+}
+
+export async function runNativeWatchCheck(): Promise<
+  (NativeWatchDiagnostics & { running: boolean }) | null
+> {
+  if (!hasNativeDeviceBridge()) return null;
+  try {
+    return await NativeDeviceBridge.runWatchCheck();
+  } catch {
+    return null;
+  }
+}
+
+// 打断重发时新旧两轮会交叉 hold/release，用引用计数避免旧回合把新回合的锁放掉
+let nativeAwakeHolds = 0;
+
+/** 回合开始时持有 WakeLock，锁屏休眠时后台 tick 仍能执行。 */
+export async function holdNativeAwakeForTurn(): Promise<void> {
+  if (!hasNativeDeviceBridge()) return;
+  nativeAwakeHolds += 1;
+  if (nativeAwakeHolds > 1) return;
+  try {
+    await NativeDeviceBridge.holdAwake();
+  } catch {
+    // 旧 APK 没有这个方法，忽略
+  }
+}
+
+export async function releaseNativeAwake(): Promise<void> {
+  if (!hasNativeDeviceBridge()) return;
+  nativeAwakeHolds = Math.max(0, nativeAwakeHolds - 1);
+  if (nativeAwakeHolds > 0) return;
+  try {
+    await NativeDeviceBridge.releaseAwake();
+  } catch {
+    // ignore
   }
 }
 

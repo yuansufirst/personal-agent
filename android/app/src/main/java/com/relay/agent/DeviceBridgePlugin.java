@@ -114,6 +114,7 @@ public class DeviceBridgePlugin extends Plugin {
     private static final String KEY_FOLDER_URI = "saf_folder_uri_v1";
 
     private final ExecutorService ioExecutor = Executors.newCachedThreadPool();
+    private static final ExecutorService WATCH_CHECK_EXECUTOR = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     // -------------------------------------------------------------------------
@@ -919,6 +920,76 @@ public class DeviceBridgePlugin extends Plugin {
         } catch (Throwable t) {
             call.reject("后台监听取消失败：" + t.getMessage());
         }
+    }
+
+    /** 后台通知诊断：目标、通知权限与落盘日志一起返回。 */
+    @PluginMethod
+    public void getWatchDiagnostics(PluginCall call) {
+        try {
+            call.resolve(watchDiagnostics());
+        } catch (Throwable t) {
+            call.reject("读取后台诊断失败：" + t.getMessage());
+        }
+    }
+
+    /** 立即跑一次后台检查（不影响 12s 定时器），用于用户复现/自检。 */
+    @PluginMethod
+    public void runWatchCheck(PluginCall call) {
+        // tick 内部要发 HTTP + 等一次 WS 快照，绝不能阻塞 Capacitor 的插件线程
+        WATCH_CHECK_EXECUTOR.execute(() -> {
+            try {
+                boolean running = RelayWatchWorker.tick(getContext());
+                JSObject out = watchDiagnostics();
+                out.put("running", running);
+                call.resolve(out);
+            } catch (Throwable t) {
+                call.reject("后台自检失败：" + t.getMessage());
+            }
+        });
+    }
+
+    private JSObject watchDiagnostics() {
+        Context ctx = getContext();
+        SharedPreferences sp = RelayWatchWorker.prefs(ctx);
+        JSObject out = new JSObject();
+        out.put("enabled", sp.getBoolean(RelayWatchWorker.KEY_ENABLED, false));
+        out.put("url", sp.getString(RelayWatchWorker.KEY_URL, ""));
+        out.put("sessionId", sp.getString(RelayWatchWorker.KEY_SESSION, ""));
+        out.put("notificationsAllowed", RelayReminderReceiver.canPostNotifications(ctx));
+        out.put("serviceRunning", RelayKeepAliveService.isRunning());
+        out.put("log", RelayWatchWorker.readLog(ctx));
+        out.put("nowMs", System.currentTimeMillis());
+        return out;
+    }
+
+    /** 回合开始时给前台服务续一个 WakeLock，锁屏休眠时 12s tick 仍能执行。 */
+    @PluginMethod
+    public void holdAwake(PluginCall call) {
+        try {
+            // 服务已在跑就直接加锁；没跑则用 START 动作拉起并加锁
+            RelayKeepAliveService.requestHoldWakeLock();
+            Intent intent = new Intent(getContext(), RelayKeepAliveService.class);
+            intent.setAction(RelayKeepAliveService.ACTION_HOLD_AWAKE);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                getContext().startForegroundService(intent);
+            } else {
+                getContext().startService(intent);
+            }
+            JSObject out = new JSObject();
+            out.put("ok", true);
+            call.resolve(out);
+        } catch (Throwable t) {
+            call.reject("保持后台唤醒失败：" + t.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void releaseAwake(PluginCall call) {
+        // 直接释放静态实例持有的锁；不必再后台 startService（Android 12+ 会拒绝）
+        RelayKeepAliveService.requestReleaseWakeLock();
+        JSObject out = new JSObject();
+        out.put("ok", true);
+        call.resolve(out);
     }
 
     @PluginMethod

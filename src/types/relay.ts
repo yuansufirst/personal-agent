@@ -352,6 +352,10 @@ export interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
   timestamp: string;
+  /** Session turn id (from session/follow records); used to merge snapshots by turn instead of by text. */
+  turnId?: number;
+  /** Committed session log sequence of the last event that produced this message. */
+  seq?: number;
   attachments?: ChatAttachment[];
   cards?: InteractiveCard[];
   thinking?: string;

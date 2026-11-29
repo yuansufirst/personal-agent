@@ -800,6 +800,7 @@ function extractMediaAttachments(
 
 interface FollowParsedEvent {
   isSnapshot?: boolean;
+  turnStart?: number;
   delta?: string;
   reasoningDelta?: string;
   toolStep?: AgentToolStep;
@@ -829,6 +830,10 @@ function parseSingleEventObject(
     const streamFrame = (obj.frame && typeof obj.frame === 'object'
       ? (obj.frame as Record<string, unknown>)
       : {}) as Record<string, unknown>;
+    if (streamFrame.type === 'start') {
+      const turnRaw = streamFrame.turn;
+      return typeof turnRaw === 'number' ? { turnStart: turnRaw } : {};
+    }
     if (streamFrame.type === 'chunk') {
       const chunk = (streamFrame.chunk && typeof streamFrame.chunk === 'object'
         ? (streamFrame.chunk as Record<string, unknown>)
@@ -1369,6 +1374,8 @@ function inspectSnapshotStatus(raw: unknown, depth = 0): 'idle' | 'busy' | 'unkn
  */
 interface FollowRecordEvent {
   type?: string;
+  /** Committed session log sequence (records carry it on every event). */
+  seq?: number;
   time?: number;
   data?: {
     turn?: number;
@@ -1425,8 +1432,18 @@ function assistantTextFromEvent(ev: FollowRecordEvent | null | undefined): strin
     .trim();
 }
 
-/** 把 records 里的 assistant/message 按 turn 归并成历史消息。 */
-function extractMessagesFromFollowRecords(
+function readEventTurn(ev: FollowRecordEvent | null | undefined): number | undefined {
+  const turn = ev?.data?.turn;
+  return typeof turn === 'number' && Number.isFinite(turn) ? turn : undefined;
+}
+
+function readEventSeq(ev: FollowRecordEvent | null | undefined): number | undefined {
+  const seq = ev?.seq;
+  return typeof seq === 'number' && Number.isFinite(seq) ? seq : undefined;
+}
+
+/** 把 records 里的 assistant/message 按 turn 归并成历史消息：一轮只保留最后一段完整文本。 */
+export function extractMessagesFromFollowRecords(
   raw: unknown,
   serverUrl?: string,
   sessionId?: string
@@ -1434,7 +1451,8 @@ function extractMessagesFromFollowRecords(
   const records = readFollowRecords(raw);
   if (records.length === 0) return [];
   const out: ChatMessage[] = [];
-  let current: { turn?: number; text: string; ts?: number } | null = null;
+  let current: { turn?: number; text: string; ts?: number; seq?: number } | null = null;
+  let pendingTurn: number | undefined;
 
   const flush = () => {
     if (!current) return;
@@ -1442,11 +1460,13 @@ function extractMessagesFromFollowRecords(
     if (text) {
       const parsed = extractRelayCards(text);
       out.push({
-        id: `hist-rec-${sessionId || 'session'}-${out.length}-${current.turn ?? 0}`,
+        id: `hist-rec-${sessionId || 'session'}-t${current.turn ?? 'x'}-${out.length}`,
         role: 'assistant',
         content: parsed.cleanText || text,
         cards: parsed.cards.length > 0 ? parsed.cards : undefined,
         timestamp: formatShortTime(current.ts),
+        turnId: current.turn,
+        seq: current.seq,
       });
     }
     current = null;
@@ -1457,8 +1477,15 @@ function extractMessagesFromFollowRecords(
     if (!rec) continue;
     const ev = ((rec.event as FollowRecordEvent) ?? (rec as FollowRecordEvent)) || null;
     const type = ev?.type || '';
-    if (type === 'turn/start' || type === 'turn/end') {
+    const turnOfEvent = readEventTurn(ev);
+    if (type === 'turn/start') {
       flush();
+      pendingTurn = turnOfEvent ?? (pendingTurn !== undefined ? pendingTurn + 1 : undefined);
+      continue;
+    }
+    if (type === 'turn/end') {
+      flush();
+      pendingTurn = undefined;
       continue;
     }
     if (type === 'agent/inbox/spliced') {
@@ -1477,37 +1504,132 @@ function extractMessagesFromFollowRecords(
     if (type !== 'assistant/message') continue;
     const text = assistantTextFromEvent(ev);
     if (!text) continue;
-    const turn = ev?.data?.turn;
+    const turn: number | undefined = turnOfEvent ?? pendingTurn ?? (current ? current.turn : undefined);
     if (!current || current.turn !== turn) {
       flush();
-      current = { turn, text, ts: ev?.time };
+      current = { turn, text, ts: ev?.time, seq: readEventSeq(ev) };
     } else {
-      current.text = current.text ? `${current.text}\n${text}` : text;
+      // dsh 每个 step 提交一条完整的 assistant/message；同一轮里后到的就是更完整的版本，
+      // 直接覆盖而不是拼接，避免重连快照把一轮拆成多条/重复文本。
+      current.text = text;
       if (ev?.time) current.ts = ev.time;
+      const seq = readEventSeq(ev);
+      if (seq !== undefined) current.seq = seq;
     }
   }
   flush();
   return out;
 }
 
-/** 只取「最后一个回合」的 assistant 文本，避免重连时把整段历史当成当前回复。 */
-function lastAssistantTextFromRecords(raw: unknown): string {
+/** 快照里最后一个回合的最后一段 assistant 文本（重连只补这一段，不重放整份历史）。 */
+export function lastTurnAssistantFromRecords(raw: unknown): {
+  text: string;
+  turnId?: number;
+  seq?: number;
+} {
   const records = readFollowRecords(raw);
-  let text = '';
+  let latest: { text: string; turnId?: number; seq?: number } = { text: '' };
+  let currentTurn: number | undefined;
   for (const record of records) {
     const rec = record as Record<string, unknown> | null;
     if (!rec) continue;
     const ev = ((rec.event as FollowRecordEvent) ?? (rec as FollowRecordEvent)) || null;
     if (!ev) continue;
+    const turn = readEventTurn(ev);
     if (ev.type === 'turn/start') {
-      text = '';
+      if (turn !== undefined) currentTurn = turn;
+      continue;
+    }
+    if (ev.type === 'turn/end') {
+      currentTurn = undefined;
       continue;
     }
     if (ev.type !== 'assistant/message') continue;
     const piece = assistantTextFromEvent(ev);
-    if (piece) text = text ? `${text}\n${piece}` : piece;
+    if (!piece) continue;
+    latest = { text: piece, turnId: turn ?? currentTurn, seq: readEventSeq(ev) };
   }
-  return text;
+  return latest;
+}
+
+/** 快照 records 里出现过的最大 turn id（用于区分「本轮」和「历史回放」）。 */
+function latestTurnIdFromRecords(raw: unknown): number {
+  let max = -1;
+  for (const record of readFollowRecords(raw)) {
+    const rec = record as Record<string, unknown> | null;
+    if (!rec) continue;
+    const ev = ((rec.event as FollowRecordEvent) ?? (rec as FollowRecordEvent)) || null;
+    const turn = readEventTurn(ev);
+    if (turn !== undefined && turn > max) max = turn;
+  }
+  return max;
+}
+
+/**
+ * 快照 `assistantStream.activeAttempt.stream` 是服务端为 Web 客户端保留的
+ * 「当前进行中回合」的增量文本；重连时它才是补齐正在流式输出内容的正解。
+ */
+export function textFromAssistantStreamBaseline(
+  raw: unknown
+): { text: string; turnId?: number } | null {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+  if (!obj) return null;
+  const baselineRaw =
+    obj.assistantStream ??
+    (obj.value && typeof obj.value === 'object'
+      ? (obj.value as Record<string, unknown>).assistantStream
+      : undefined);
+  if (!baselineRaw || typeof baselineRaw !== 'object') return null;
+  const attempt = (baselineRaw as Record<string, unknown>).activeAttempt;
+  if (!attempt || typeof attempt !== 'object') return null;
+  const stream = (attempt as Record<string, unknown>).stream;
+  if (!Array.isArray(stream)) return null;
+
+  const pieces: string[] = [];
+  const visit = (node: unknown, depth = 0) => {
+    if (!node || depth > 3) return;
+    if (typeof node === 'string') return;
+    if (Array.isArray(node)) {
+      node.forEach((entry) => visit(entry, depth + 1));
+      return;
+    }
+    if (typeof node !== 'object') return;
+    const chunk = node as Record<string, unknown>;
+    const type = String(chunk.type ?? '');
+    // 压缩后的增量 run：{ type: 'text-chunks', texts: [...] }
+    if (type === 'text-chunks' && Array.isArray(chunk.texts)) {
+      pieces.push(chunk.texts.filter((t): t is string => typeof t === 'string').join(''));
+      return;
+    }
+    // 未压缩的原始 chunk：{ type: 'chunk', chunk: { type: 'text-delta', text } }
+    if (type === 'chunk' && chunk.chunk && typeof chunk.chunk === 'object') {
+      visit(chunk.chunk, depth + 1);
+      return;
+    }
+    if (type === 'text-delta' && typeof chunk.text === 'string') {
+      pieces.push(chunk.text);
+      return;
+    }
+    if (type === 'text' && typeof chunk.text === 'string') {
+      pieces.push(chunk.text);
+      return;
+    }
+    if (chunk.delta && typeof chunk.delta === 'object') {
+      const delta = chunk.delta as Record<string, unknown>;
+      if (String(delta.type ?? '') === 'text-delta' && typeof delta.text === 'string') {
+        pieces.push(delta.text);
+        return;
+      }
+    }
+    if (typeof chunk.textDelta === 'string') pieces.push(chunk.textDelta);
+  };
+  visit(stream);
+
+  const turnRaw = (attempt as Record<string, unknown>).turn;
+  return {
+    text: pieces.join(''),
+    turnId: typeof turnRaw === 'number' ? turnRaw : undefined,
+  };
 }
 
 function extractHistoryMessagesFromSnapshot(
@@ -1662,23 +1784,178 @@ function extractHistoryMessagesFromSnapshot(
   return results;
 }
 
-function mergeHistoryLists(existing: ChatMessage[], incoming: ChatMessage[]): ChatMessage[] {
+function messageFingerprintKey(m: ChatMessage): string {
+  return `${m.role}:${normalizeMessageFingerprint(m.content)}:${m.attachments?.length || 0}`;
+}
+
+/** 同一轮/同一句话的本地气泡与快照合并：保留本地元数据，文本取更完整的一方。 */
+function mergeChatMessage(existing: ChatMessage, incoming: ChatMessage): ChatMessage {
+  return {
+    ...existing,
+    ...incoming,
+    id: existing.id || incoming.id,
+    content: incoming.content.length >= existing.content.length ? incoming.content : existing.content,
+    attachments: incoming.attachments?.length ? incoming.attachments : existing.attachments,
+    cards: incoming.cards?.length ? incoming.cards : existing.cards,
+    thinking: incoming.thinking || existing.thinking,
+    toolSteps: incoming.toolSteps?.length ? incoming.toolSteps : existing.toolSteps,
+    streaming: incoming.streaming ?? existing.streaming,
+    turnId: incoming.turnId ?? existing.turnId,
+    seq: incoming.seq ?? existing.seq,
+  };
+}
+
+/**
+ * 合并快照与已有消息。turn 是身份单位：同一轮只保留一条 assistant 气泡，
+ * 快照文本覆盖旧内容而不是追加；没有 turn id 的消息才退回 role+文本指纹去重。
+ */
+export function mergeHistoryLists(
+  existing: ChatMessage[],
+  incoming: ChatMessage[],
+  preferIncomingOrder = false
+): ChatMessage[] {
   if (incoming.length === 0) return existing;
-  if (existing.length === 0) return incoming;
-  // If incoming is already a fuller snapshot containing at least as many messages, prefer it
-  if (incoming.length >= existing.length) return incoming;
-  const merged = [...existing];
-  const seen = new Set(
-    merged.map((m) => `${m.role}:${normalizeMessageFingerprint(m.content)}:${m.attachments?.length || 0}`)
-  );
-  for (const m of incoming) {
-    const key = `${m.role}:${normalizeMessageFingerprint(m.content)}:${m.attachments?.length || 0}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      merged.push(m);
+
+  if (existing.length === 0) {
+    const deduped: ChatMessage[] = [];
+    const turnIndex = new Map<number, number>();
+    for (const msg of incoming) {
+      if (msg.role === 'assistant' && typeof msg.turnId === 'number' && turnIndex.has(msg.turnId)) {
+        const idx = turnIndex.get(msg.turnId)!;
+        deduped[idx] = mergeChatMessage(deduped[idx], msg);
+        continue;
+      }
+      if (msg.role === 'assistant' && typeof msg.turnId === 'number') {
+        turnIndex.set(msg.turnId, deduped.length);
+      }
+      deduped.push({ ...msg });
     }
+    return deduped;
+  }
+
+  if (preferIncomingOrder) {
+    // 以服务端快照顺序为准（它才是会话真实顺序），本地消息只用于补元数据
+    const localUsed = new Set<number>();
+    const findLocal = (msg: ChatMessage): ChatMessage | undefined => {
+      if (msg.role === 'assistant' && typeof msg.turnId === 'number') {
+        const idx = existing.findIndex(
+          (m, i) => !localUsed.has(i) && m.role === 'assistant' && m.turnId === msg.turnId
+        );
+        if (idx >= 0) {
+          localUsed.add(idx);
+          return existing[idx];
+        }
+      }
+      const key = messageFingerprintKey(msg);
+      const idx = existing.findIndex(
+        (m, i) => !localUsed.has(i) && messageFingerprintKey(m) === key
+      );
+      if (idx < 0) return undefined;
+      localUsed.add(idx);
+      return existing[idx];
+    };
+    const result = incoming.map((msg) => {
+      const local = findLocal(msg);
+      return local ? mergeChatMessage(local, msg) : { ...msg };
+    });
+    existing.forEach((m, i) => {
+      if (localUsed.has(i)) return;
+      // 流式占位由快照接管；其它本地独有消息（刚发出、云端还没落盘）保留在末尾
+      if (m.role === 'assistant' && m.streaming) return;
+      result.push({ ...m });
+    });
+    return result;
+  }
+
+  const merged = existing.map((m) => ({ ...m }));
+  const turnIndex = new Map<number, number>();
+  const fingerprintIndex = new Map<string, number[]>();
+  merged.forEach((m, i) => {
+    if (m.role === 'assistant' && typeof m.turnId === 'number') turnIndex.set(m.turnId, i);
+    const key = messageFingerprintKey(m);
+    const bucket = fingerprintIndex.get(key) || [];
+    bucket.push(i);
+    fingerprintIndex.set(key, bucket);
+  });
+
+  const consumed = new Set<number>();
+  for (const msg of incoming) {
+    if (msg.role === 'assistant' && typeof msg.turnId === 'number' && turnIndex.has(msg.turnId)) {
+      const idx = turnIndex.get(msg.turnId)!;
+      merged[idx] = mergeChatMessage(merged[idx], msg);
+      consumed.add(idx);
+      continue;
+    }
+    const key = messageFingerprintKey(msg);
+    const bucket = fingerprintIndex.get(key) || [];
+    const match = bucket.find((idx) => !consumed.has(idx));
+    if (match !== undefined) {
+      merged[match] = mergeChatMessage(merged[match], msg);
+      consumed.add(match);
+      continue;
+    }
+    // streaming 占位气泡没有 turn id：让新到的最终气泡接管它，避免出现两条
+    if (msg.role === 'assistant' && typeof msg.turnId === 'number') {
+      const maxTurnSeen = merged.reduce(
+        (acc, m) => (typeof m.turnId === 'number' && m.turnId > acc ? m.turnId : acc),
+        -1
+      );
+      const placeholderIdx =
+        msg.turnId > maxTurnSeen
+          ? merged.findIndex(
+              (m, idx) => !consumed.has(idx) && m.role === 'assistant' && m.streaming
+            )
+          : -1;
+      if (placeholderIdx >= 0) {
+        merged[placeholderIdx] = {
+          ...mergeChatMessage(merged[placeholderIdx], msg),
+          turnId: msg.turnId ?? merged[placeholderIdx].turnId,
+          streaming: false,
+        };
+        consumed.add(placeholderIdx);
+        if (typeof msg.turnId === 'number') {
+          turnIndex.set(msg.turnId, placeholderIdx);
+        }
+        continue;
+      }
+    }
+    if (msg.role === 'assistant' && typeof msg.turnId === 'number') {
+      turnIndex.set(msg.turnId, merged.length);
+    }
+    fingerprintIndex.set(key, [...bucket, merged.length]);
+    merged.push({ ...msg });
   }
   return merged;
+}
+
+/** 轻量探活/恢复用：读一次被动状态（单个 HTTP 请求，不常驻）。 */
+async function fetchDshSessionState(
+  config: ConnectionConfig,
+  sessionId: string,
+  timeoutMs = 8000
+): Promise<{ running: boolean; active: boolean; cursor: number } | null> {
+  try {
+    const res = await callDshHttpUnary(
+      config,
+      'session/state',
+      { request: { sessionId } },
+      undefined,
+      timeoutMs
+    );
+    const obj = res && typeof res === 'object' ? (res as Record<string, unknown>) : null;
+    if (!obj) return null;
+    const value =
+      obj.value && typeof obj.value === 'object' ? (obj.value as Record<string, unknown>) : obj;
+    const rawCursor = value.cursor;
+    const cursor = typeof rawCursor === 'number' ? rawCursor : Number(rawCursor ?? 0);
+    return {
+      running: Boolean(value.running),
+      active: Boolean(value.active),
+      cursor: Number.isFinite(cursor) ? cursor : 0,
+    };
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -2401,8 +2678,19 @@ export function streamDshMuxReply(
     const MAX_RECONNECT_ATTEMPTS = 12;
     let reconnectTimer = 0;
     let connectTimer = 0;
+    let frameWatchdogTimer = 0;
     let lastDeltaChunk = '';
     let lastDeltaAt = 0;
+    let currentTurnId: number | undefined;
+    // Reconnect recovery: turn-aware baseline, one-shot probe, bounded polling fallback.
+    let baselineMaxTurn = -1;
+    let reconnectLiveFrames = 0;
+    let reconnectSnapshotSeen = false;
+    let fallbackTimer = 0;
+    let fallbackActive = false;
+    let fallbackInFlight = false;
+    let fallbackAttempts = 0;
+    let fallbackLastCursor = -1;
 
     // Pre-turn baseline for strict deduplicated recovery if WS disconnects mid-turn
     const localPriorAssistant = (options?.existingHistory || []).filter(
@@ -2434,6 +2722,7 @@ export function streamDshMuxReply(
         done && s.status === 'running' ? { ...s, status: 'done' as const } : s
       );
       onChunk({
+        turnId: currentTurnId,
         text: done
           ? cleanText ||
             accumulated ||
@@ -2475,7 +2764,24 @@ export function streamDshMuxReply(
 
     const cleanup = () => {
       window.clearTimeout(reconnectTimer);
+      window.clearTimeout(frameWatchdogTimer);
+      frameWatchdogTimer = 0;
+      window.clearTimeout(fallbackTimer);
+      fallbackTimer = 0;
+      fallbackActive = false;
       closeActiveSocket();
+    };
+
+    /** 长时间（5 分钟）没有任何帧：多半是半死连接，主动重连一次（不是轮询）。 */
+    const resetFrameWatchdog = () => {
+      window.clearTimeout(frameWatchdogTimer);
+      frameWatchdogTimer = 0;
+      if (settled || !promptSubmitted) return;
+      frameWatchdogTimer = window.setTimeout(() => {
+        frameWatchdogTimer = 0;
+        if (settled || !promptSubmitted || reconnectTimer) return;
+        scheduleReconnect('长时间没有收到任何数据');
+      }, 300_000);
     };
 
     const fail = (err: Error) => {
@@ -2525,16 +2831,18 @@ export function streamDshMuxReply(
       if (assistantMsgs.length === 0) return false;
       const latest = assistantMsgs[assistantMsgs.length - 1];
       const latestSig = normalizeMessageFingerprint(latest.content);
+      // 有 turn id 时只认「本轮之后」的回复，避免把快照里的历史回放当成新消息。
       const isNewReply =
-        assistantMsgs.length > baselineAssistantCount ||
-        (latestSig.length > 0 && latestSig !== baselineLastAssistantSig);
+        typeof latest.turnId === 'number'
+          ? latest.turnId > baselineMaxTurn
+          : assistantMsgs.length > baselineAssistantCount ||
+            (latestSig.length > 0 && latestSig !== baselineLastAssistantSig);
 
       if (!isNewReply) return false;
 
-      // Replace authoritatively (NEVER +=) so reconnecting never duplicates text
-      if (latest.content && latest.content.length >= accumulated.length) {
-        accumulated = latest.content;
-      } else if (latest.content && !accumulated) {
+      // Replace authoritatively (NEVER +=) so reconnecting never duplicates text.
+      // 注意：不要在这里推进 baselineMaxTurn，否则同一轮后续再拉快照会被误判成「旧消息」。
+      if (latest.content && (!accumulated || latest.content.length >= accumulated.length)) {
         accumulated = latest.content;
       }
       if (latest.attachments?.length) {
@@ -2571,6 +2879,7 @@ export function streamDshMuxReply(
           );
           if (!promptSubmitted) {
             // Capture exact server-side baseline BEFORE submitting the new prompt
+            baselineMaxTurn = Math.max(baselineMaxTurn, latestTurnIdFromRecords(item));
             const priorAsst = snapMsgs.filter(
               (m) => m.role === 'assistant' && m.content.trim().length > 0
             );
@@ -2581,25 +2890,53 @@ export function streamDshMuxReply(
               );
             }
           } else if (isReconnectedSocket) {
+            // 快照本身带着当前进行中回合的增量文本，先把它补回界面
+            const streamBaseline = textFromAssistantStreamBaseline(item);
+            if (
+              streamBaseline &&
+              streamBaseline.text &&
+              (streamBaseline.turnId === undefined || streamBaseline.turnId > baselineMaxTurn) &&
+              streamBaseline.text.length >= accumulated.length
+            ) {
+              accumulated = streamBaseline.text;
+              emitUpdate(false);
+            }
             const snapStatus = inspectSnapshotStatus(item);
             if (reconcileRecoveredHistory(snapMsgs, snapStatus)) {
               return;
             }
-            // If server says idle after reconnect but snapshot omitted inline history, fetch once via history loader
-            if (snapStatus === 'idle') {
-              void loadDshSessionHistory(config, resolvedSessionId).then((hist) => {
-                if (settled) return;
-                if (!reconcileRecoveredHistory(hist, 'idle') && (accumulated || receivedAttachments.length > 0)) {
-                  emitUpdate(true);
-                  succeed();
-                }
-              });
+            if (!reconnectSnapshotSeen) {
+              reconnectSnapshotSeen = true;
+              startReconnectRecovery();
             }
           }
           continue;
         }
 
         if (!sawPostPromptEvent) continue;
+
+        if (typeof info.turnStart === 'number') {
+          currentTurnId = info.turnStart;
+        }
+
+        if (promptSubmitted) {
+          reconnectLiveFrames += 1;
+          if (fallbackActive) stopFallbackPolling();
+          if (isReconnectedSocket && reconnectAttempts > 0) {
+            reconnectAttempts = 0;
+          }
+          if (isReconnectedSocket) {
+            const reconnectStep = toolStepsMap.get('relay-reconnect');
+            if (reconnectStep && reconnectStep.status === 'running') {
+              toolStepsMap.set('relay-reconnect', {
+                id: 'relay-reconnect',
+                name: '已自动重连，继续接收回复',
+                status: 'done',
+              });
+              emitUpdate(false);
+            }
+          }
+        }
 
         if (info.error) {
           fail(new Error(`Agent 执行出错：${info.error}`));
@@ -2660,6 +2997,165 @@ export function streamDshMuxReply(
       }
     };
 
+    const stopFallbackPolling = () => {
+      if (fallbackTimer) {
+        window.clearTimeout(fallbackTimer);
+        fallbackTimer = 0;
+      }
+      if (!fallbackActive) return;
+      fallbackActive = false;
+      if (toolStepsMap.has('relay-recover')) {
+        toolStepsMap.set('relay-recover', {
+          id: 'relay-recover',
+          name: '订阅已恢复，继续接收增量',
+          status: 'done',
+        });
+        emitUpdate(false);
+      }
+    };
+
+    /** 用一次快照收尾；拿不到文本也不报错，交给顶部同步按钮兜底。 */
+    const finishFromSnapshot = async () => {
+      const hist = await loadDshSessionHistory(config, resolvedSessionId);
+      if (settled) return;
+      if (reconcileRecoveredHistory(hist, 'idle')) return;
+      stopFallbackPolling();
+      emitUpdate(true);
+      succeed();
+    };
+
+    /**
+     * 只在探活失败后启用：每 4.5s 读一次 session/state，回合结束就拉快照收尾。
+     * 收到任何实时增量帧会立刻停掉（stopFallbackPolling），不做常驻轮询。
+     */
+    const beginFallbackPolling = (reason: string) => {
+      if (settled || fallbackActive) return;
+      fallbackActive = true;
+      fallbackInFlight = false;
+      fallbackAttempts = 0;
+      fallbackLastCursor = -1;
+      toolStepsMap.set('relay-recover', {
+        id: 'relay-recover',
+        name: '订阅未推送增量，已切换为定时补齐',
+        status: 'running',
+        detail: reason,
+      });
+      emitUpdate(false);
+
+      const poll = async () => {
+        if (settled || !fallbackActive) return;
+        if (fallbackInFlight) return;
+        fallbackInFlight = true;
+        fallbackAttempts += 1;
+        const prevCursor = fallbackLastCursor;
+        try {
+          const state = await fetchDshSessionState(config, resolvedSessionId);
+          if (settled || !fallbackActive) return;
+          if (!state) {
+            if (fallbackAttempts >= 45) {
+              await finishFromSnapshot();
+              return;
+            }
+          } else {
+            fallbackLastCursor = state.cursor;
+            if (!state.running) {
+              await finishFromSnapshot();
+              return;
+            }
+            // 只有已提交进度变化时才补一次快照，避免频繁开订阅
+            if (prevCursor >= 0 && state.cursor !== prevCursor) {
+              const hist = await loadDshSessionHistory(config, resolvedSessionId);
+              if (settled || !fallbackActive) return;
+              reconcileRecoveredHistory(hist, 'busy');
+            }
+          }
+        } finally {
+          fallbackInFlight = false;
+        }
+        if (settled || !fallbackActive) return;
+        fallbackTimer = window.setTimeout(poll, 4500);
+      };
+
+      void poll();
+    };
+
+    /** 同一条 socket 上开一个 observeEvent 轻量探活流，收到 ready 即确认订阅通路正常。 */
+    const probeFollowLiveness = (): Promise<boolean> =>
+      new Promise((resolve) => {
+        if (settled || !mux) {
+          resolve(false);
+          return;
+        }
+        let done = false;
+        let probeStreamId = '';
+        const settle = (ok: boolean) => {
+          if (done) return;
+          done = true;
+          window.clearTimeout(timer);
+          if (probeStreamId) {
+            try {
+              mux?.cancelStream(probeStreamId);
+            } catch {
+              // ignore
+            }
+          }
+          resolve(ok);
+        };
+        const timer = window.setTimeout(() => settle(false), 4000);
+        try {
+          probeStreamId = mux.openStream(
+            'session/observeEvent',
+            { request: { address: { kind: 'session', sessionId: resolvedSessionId } } },
+            {
+              onItem: () => settle(true),
+              onEnd: () => settle(false),
+              onError: () => settle(false),
+            }
+          );
+        } catch {
+          settle(false);
+        }
+      });
+
+    const startReconnectRecovery = () => {
+      window.setTimeout(async () => {
+        if (settled || !promptSubmitted) return;
+        try {
+          const framesBeforeProbe = reconnectLiveFrames;
+          const probed = await probeFollowLiveness();
+          if (settled) return;
+          // observeEvent 可能被旧服务端拒绝；只要 follow 还在吐帧，就不算探活失败
+          const framesDuringProbe = reconnectLiveFrames > framesBeforeProbe;
+          if (!probed && !framesDuringProbe) {
+            beginFallbackPolling('探活失败：会话流 4s 内没有响应');
+            return;
+          }
+          // 主动补一次快照（服务端快照自带 records + 进行中回合的 assistantStream）
+          const state = await fetchDshSessionState(config, resolvedSessionId);
+          if (settled) return;
+          const hist = await loadDshSessionHistory(config, resolvedSessionId);
+          if (settled) return;
+          const snapStatus = state ? (state.running ? 'busy' : 'idle') : 'unknown';
+          if (reconcileRecoveredHistory(hist, snapStatus)) return;
+          if (snapStatus === 'idle') {
+            await finishFromSnapshot();
+            return;
+          }
+          if (!toolStepsMap.has('relay-recover')) {
+            toolStepsMap.set('relay-recover', {
+              id: 'relay-recover',
+              name: '已重连，等待本轮增量',
+              status: 'running',
+              detail: '探活通过，继续接收服务端推送',
+            });
+            emitUpdate(false);
+          }
+        } catch {
+          if (!settled) beginFallbackPolling('恢复流程异常，改用轮询补齐');
+        }
+      }, 400);
+    };
+
     const scheduleReconnect = (closeHint?: string) => {
       if (settled || signal?.aborted || !promptSubmitted || !resolvedSessionId) return;
 
@@ -2695,6 +3191,7 @@ export function streamDshMuxReply(
       emitUpdate(false);
 
       reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = 0;
         if (settled || signal?.aborted) return;
         openFollowSocket(true);
       }, delayMs);
@@ -2702,6 +3199,9 @@ export function streamDshMuxReply(
 
     const openFollowSocket = (isReconnect: boolean, onFirstOpen?: () => Promise<void>) => {
       if (settled || signal?.aborted) return;
+      if (isReconnect) {
+        reconnectSnapshotSeen = false;
+      }
 
       connectTimer = window.setTimeout(() => {
         if (isReconnect) {
@@ -2747,22 +3247,16 @@ export function streamDshMuxReply(
 
         followStreamId = mux.openStream('session/follow', followArgs, {
           onItem: (item) => {
-            if (isReconnect && reconnectAttempts > 0) {
-              // Reset attempt counter once we receive live frames again
-              reconnectAttempts = 0;
-              if (toolStepsMap.has('relay-reconnect')) {
-                toolStepsMap.set('relay-reconnect', {
-                  id: 'relay-reconnect',
-                  name: '已自动重连，继续接收回复',
-                  status: 'done',
-                });
-                emitUpdate(false);
-              }
-            }
+            resetFrameWatchdog();
             if (isReconnect) {
-              const recovered = lastAssistantTextFromRecords(item);
-              if (recovered && recovered.length > accumulated.length) {
-                accumulated = recovered;
+              // 只补「本轮之后」的最后一段文本，不把快照里的历史整份重放成新消息。
+              const recovered = lastTurnAssistantFromRecords(item);
+              if (
+                recovered.text &&
+                (recovered.turnId === undefined || recovered.turnId > baselineMaxTurn) &&
+                recovered.text.length > accumulated.length
+              ) {
+                accumulated = recovered.text;
                 emitUpdate(false);
               }
             }
@@ -2788,27 +3282,7 @@ export function streamDshMuxReply(
         });
 
         if (isReconnect) {
-          // Also proactively check session history right after reconnecting in case the turn already completed
-          window.setTimeout(() => {
-            if (settled || ws !== socket) return;
-            void loadDshSessionHistory(config, resolvedSessionId).then((hist) => {
-              if (settled) return;
-              // Only finalize from history if we haven't received live streaming chunks since reconnect
-              // OR if history already has a longer completed reply beyond baseline
-              const asst = hist.filter((m) => m.role === 'assistant' && m.content.trim().length > 0);
-              if (asst.length > baselineAssistantCount) {
-                const latest = asst[asst.length - 1];
-                const sig = normalizeMessageFingerprint(latest.content);
-                if (sig !== baselineLastAssistantSig && latest.content.length > accumulated.length) {
-                  accumulated = latest.content;
-                  if (latest.attachments?.length) {
-                    appendReceivedAttachments(latest.attachments);
-                  }
-                  emitUpdate(false);
-                }
-              }
-            });
-          }, 900);
+          // 重连后的补齐/探活由 startReconnectRecovery 统一处理（收到快照后触发）
           return;
         }
 
@@ -2993,6 +3467,7 @@ export function streamDshMuxReply(
           const requestId = mintStreamId();
           const clientTimeZone = getClientTimeZone();
           sawPostPromptEvent = true;
+          resetFrameWatchdog();
 
           const contentCandidates = buildMultimodalContentCandidates(
             prompt,

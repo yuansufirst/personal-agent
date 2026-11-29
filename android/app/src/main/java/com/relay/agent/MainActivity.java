@@ -36,6 +36,13 @@ public class MainActivity extends BridgeActivity {
         applySafeEdgeToEdgeInsets();
     }
 
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // 服务若被 ROM 杀掉，回到前台时再拉一次
+        startKeepAliveService();
+    }
+
     /** 拉起前台服务，切后台时进程不被回收、连接能保持。 */
     private void startKeepAliveService() {
         try {

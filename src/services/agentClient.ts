@@ -22,6 +22,8 @@ export { extractRelayCards };
 
 export interface AgentReplyChunk {
   text: string;
+  /** dsh turn id of the live attempt, when the server exposes it. */
+  turnId?: number;
   cards?: InteractiveCard[];
   syncPayloads?: AgentAppSyncPayload[];
   attachments?: ChatAttachment[];

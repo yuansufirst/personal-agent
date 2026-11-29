@@ -45,6 +45,7 @@ import { buildFiveCardsShowcase } from './services/cardProtocol';
 import {
   listDshSessions,
   loadDshSessionHistory,
+  mergeHistoryLists,
   resetDshSession,
 } from './services/dshMuxClient';
 import { ChatView } from './components/ChatView';
@@ -80,12 +81,15 @@ import {
   assessDeviceActionSensitivity,
   buildAutoContextHeader,
   cancelLocalDeviceNotification,
+  clearNativeWatchTarget,
   DEFAULT_DEVICE_CONTEXT_CONFIG,
   detectSensitiveContent,
   executeDeviceAction,
   getDeviceCalendarEvents,
   getDevicePermissions,
   hasNativeDeviceBridge,
+  holdNativeAwakeForTurn,
+  releaseNativeAwake,
   scheduleLocalDeviceNotification,
   setNativeWatchTarget,
   sendLocalDeviceNotification,
@@ -683,14 +687,22 @@ export default function App() {
     }
   }, [reminders]);
 
-  // 后台监听：把当前会话告诉原生前台服务，灭屏时也能收到回复通知
+  // 后台监听：把当前会话告诉原生前台服务，灭屏时也能收到回复通知。
+  // 依赖只取字符串，避免流式输出时 activeSession 每变一次都重设目标。
+  const watchTargetUrl = (config.serverUrl || '').trim();
+  const watchTargetSid = (
+    (activeSession && activeSession.remoteSessionId) ||
+    config.sessionId ||
+    ''
+  ).trim();
   useEffect(() => {
-    if (config.mode !== 'dsh-bridge') return;
-    const url = (config.serverUrl || '').trim();
-    const sid = ((activeSession && activeSession.remoteSessionId) || config.sessionId || '').trim();
-    if (!url || !sid) return;
-    void setNativeWatchTarget(url, sid);
-  }, [config.mode, config.serverUrl, config.sessionId, activeSession]);
+    if (!hasNativeDeviceBridge()) return;
+    if (config.mode !== 'dsh-bridge' || !watchTargetUrl || !watchTargetSid) {
+      void clearNativeWatchTarget();
+      return;
+    }
+    void setNativeWatchTarget(watchTargetUrl, watchTargetSid);
+  }, [config.mode, watchTargetUrl, watchTargetSid]);
 
   // Silent phone permission executor: only pops up a confirmation dialog for sensitive data
   const runDeviceActionWithSensitivityGate = useCallback(
@@ -950,6 +962,10 @@ export default function App() {
       return;
     }
 
+    if (isStreaming) {
+      if (!quiet) showToast('正在接收回复，等这一轮结束再同步');
+      return;
+    }
     if (isLoadingHistory) return;
     setIsLoadingHistory(true);
     try {
@@ -961,61 +977,16 @@ export default function App() {
 
       ingestCardsFromRemoteHistory(hist);
 
-      const normalizeFp = (role: string, content: string) =>
-        `${role}:${content.replace(/\s+/g, ' ').trim().slice(0, 140)}`;
-
       setSessions((prev) =>
         prev.map((s) => {
           if (s.id !== activeSession.id) return s;
-
-          // Reconcile remote history against local messages without creating duplicates,
-          // while preserving any local-only metadata (attachments / cards / thinking traces).
-          const localByFp = new Map<string, ChatMessage[]>();
-          for (const localMsg of s.messages) {
-            const fp = normalizeFp(localMsg.role, localMsg.content);
-            const bucket = localByFp.get(fp) || [];
-            bucket.push(localMsg);
-            localByFp.set(fp, bucket);
-          }
-
-          const merged: ChatMessage[] = [];
-          const seenKeys = new Set<string>();
-
-          for (const remoteMsg of hist) {
-            const fp = normalizeFp(remoteMsg.role, remoteMsg.content);
-            const localMatches = localByFp.get(fp);
-            const matchedLocal = localMatches && localMatches.length > 0 ? localMatches.shift() : undefined;
-
-            const candidate: ChatMessage = matchedLocal
-              ? {
-                  ...remoteMsg,
-                  id: matchedLocal.id,
-                  timestamp: matchedLocal.timestamp || remoteMsg.timestamp,
-                  attachments:
-                    remoteMsg.attachments && remoteMsg.attachments.length > 0
-                      ? remoteMsg.attachments
-                      : matchedLocal.attachments,
-                  cards:
-                    remoteMsg.cards && remoteMsg.cards.length > 0
-                      ? remoteMsg.cards
-                      : matchedLocal.cards,
-                  thinking: remoteMsg.thinking || matchedLocal.thinking,
-                  toolSteps:
-                    remoteMsg.toolSteps && remoteMsg.toolSteps.length > 0
-                      ? remoteMsg.toolSteps
-                      : matchedLocal.toolSteps,
-                  streaming: false,
-                }
-              : { ...remoteMsg, streaming: false };
-
-            const dedupKey = `${candidate.role}:${candidate.content.replace(/\s+/g, ' ').trim()}`;
-            if (seenKeys.has(dedupKey) && merged.length > 0 && merged[merged.length - 1].role === candidate.role) {
-              continue;
-            }
-            seenKeys.add(dedupKey);
-            merged.push(candidate);
-          }
-
+          // 按 turn id 归并：同一轮只保留一条气泡，快照文本覆盖本地流式文本；
+          // 本地独有、云端还没记录的消息保留在末尾，不会被整表替换掉。
+          const merged = mergeHistoryLists(
+            s.messages,
+            hist.map((m) => ({ ...m, streaming: false })),
+            true
+          );
           return {
             ...s,
             remoteSessionId: targetRemoteId,
@@ -1029,24 +1000,31 @@ export default function App() {
 
       if (!quiet) showToast(`已同步当前会话（${hist.length} 条消息）`);
     } catch {
-      showToast('当前会话同步失败，请检查隧道状态');
+      if (!quiet) showToast('当前会话同步失败，请检查隧道状态');
     } finally {
       setIsLoadingHistory(false);
     }
   };
 
-  // 回到前台时静默同步当前会话，补上后台期间漏掉的回复
+  // 回到前台时静默补同步当前会话：锁屏/后台期间 WebSocket 可能被系统掐断，
+  // 重连只保证后续增量，回到前台补一次快照最稳。
   const syncOnResumeRef = useRef<(quiet?: boolean) => Promise<void>>(async () => {});
   syncOnResumeRef.current = handleSyncCurrentSession;
+  const resumeSyncPendingRef = useRef(false);
   useEffect(() => {
     let lastRun = 0;
     const run = () => {
       if (document.visibilityState !== 'visible') return;
       if (config.mode !== 'dsh-bridge') return;
+      // 正在流式输出时先挂起，等本轮结束后再补一次，别直接丢掉
+      if (isStreaming) {
+        resumeSyncPendingRef.current = true;
+        return;
+      }
       const sid = ((activeSession && activeSession.remoteSessionId) || config.sessionId || '').trim();
       if (!sid) return;
       const now = Date.now();
-      if (now - lastRun < 2500) return;
+      if (now - lastRun < 3000) return;
       lastRun = now;
       void syncOnResumeRef.current(true);
     };
@@ -1056,7 +1034,13 @@ export default function App() {
       document.removeEventListener('visibilitychange', run);
       window.removeEventListener('focus', run);
     };
-  }, [config.mode, config.sessionId, activeSession]);
+  }, [config.mode, config.sessionId, activeSession, isStreaming]);
+
+  useEffect(() => {
+    if (isStreaming || !resumeSyncPendingRef.current) return;
+    resumeSyncPendingRef.current = false;
+    void syncOnResumeRef.current(true);
+  }, [isStreaming]);
 
   const handleBindSessionId = async (remoteSessionId: string) => {
     const clean = remoteSessionId.trim();
@@ -1175,6 +1159,8 @@ export default function App() {
     );
 
     setIsStreaming(true);
+    // 锁屏休眠时也要让后台 12s tick 继续跑，才能及时弹回复通知
+    void holdNativeAwakeForTurn();
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -1222,6 +1208,7 @@ export default function App() {
               m.id === assistantId
                 ? {
                     ...m,
+                    turnId: chunk.turnId ?? m.turnId,
                     content: chunk.text,
                     thinking: chunk.thinking ?? m.thinking,
                     toolSteps: chunk.toolSteps ?? m.toolSteps,
@@ -1364,6 +1351,7 @@ export default function App() {
     } finally {
       setIsStreaming(false);
       abortRef.current = null;
+      void releaseNativeAwake();
     }
   };
   sendMessageRef.current = handleSendMessage;
