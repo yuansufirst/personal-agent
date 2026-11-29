@@ -1319,6 +1319,11 @@ export async function listDshSessions(config: ConnectionConfig): Promise<RemoteS
 
 function stripAutoInjectedHeaders(text: string): string {
   let out = text;
+  // 手机端注入的实时情境块：[手机实时情境] ... [/手机实时情境]，成对出现，直接整段去掉
+  const ctxBlockRe = /^\[(?:手机|设备)?实时(?:情境|上下文)\][\s\S]*?\[\/(?:手机|设备)?实时(?:情境|上下文)\]\s*/i;
+  if (ctxBlockRe.test(out)) {
+    out = out.replace(ctxBlockRe, '');
+  }
   // Strip hidden auto-prepended Relay App state sync and device context headers
   const appHeaderRe = /^\[Relay App 自动状态同步[^\]]*\][\s\S]*?\n---\n/i;
   if (appHeaderRe.test(out)) {
