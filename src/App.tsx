@@ -87,6 +87,7 @@ import {
   getDevicePermissions,
   hasNativeDeviceBridge,
   scheduleLocalDeviceNotification,
+  setNativeWatchTarget,
   sendLocalDeviceNotification,
 } from './services/deviceBridge';
 import {
@@ -681,6 +682,15 @@ export default function App() {
       }
     }
   }, [reminders]);
+
+  // 后台监听：把当前会话告诉原生前台服务，灭屏时也能收到回复通知
+  useEffect(() => {
+    if (config.mode !== 'dsh-bridge') return;
+    const url = (config.serverUrl || '').trim();
+    const sid = ((activeSession && activeSession.remoteSessionId) || config.sessionId || '').trim();
+    if (!url || !sid) return;
+    void setNativeWatchTarget(url, sid);
+  }, [config.mode, config.serverUrl, config.sessionId, activeSession]);
 
   // Silent phone permission executor: only pops up a confirmation dialog for sensitive data
   const runDeviceActionWithSensitivityGate = useCallback(

@@ -8,7 +8,12 @@ import android.app.Service;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
+
+import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
 
 import androidx.core.app.NotificationCompat;
 
@@ -22,11 +27,31 @@ import androidx.core.app.NotificationCompat;
 public class RelayKeepAliveService extends Service {
     private static final String CHANNEL_ID = "relay_keepalive";
     private static final int NOTIFICATION_ID = 4201;
+    private static final long WATCH_INTERVAL_MS = 12_000L;
+
+    private final Handler watchHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService watchExecutor = Executors.newSingleThreadExecutor();
+    private final Runnable watchTask = new Runnable() {
+        @Override
+        public void run() {
+            final RelayKeepAliveService self = RelayKeepAliveService.this;
+            watchExecutor.execute(() -> RelayWatchWorker.tick(self));
+            watchHandler.postDelayed(this, WATCH_INTERVAL_MS);
+        }
+    };
 
     @Override
     public void onCreate() {
         super.onCreate();
         createChannel();
+        watchHandler.postDelayed(watchTask, 4000L);
+    }
+
+    @Override
+    public void onDestroy() {
+        watchHandler.removeCallbacks(watchTask);
+        watchExecutor.shutdownNow();
+        super.onDestroy();
     }
 
     @Override

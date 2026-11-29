@@ -887,6 +887,41 @@ public class DeviceBridgePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void setWatchTarget(PluginCall call) {
+        try {
+            String url = call.getString("url", "");
+            String sessionId = call.getString("sessionId", "");
+            if (url == null || url.trim().isEmpty() || sessionId == null || sessionId.trim().isEmpty()) {
+                RelayWatchWorker.clear(getContext());
+                JSObject out = new JSObject();
+                out.put("ok", true);
+                out.put("enabled", false);
+                call.resolve(out);
+                return;
+            }
+            RelayWatchWorker.saveTarget(getContext(), url.trim(), sessionId.trim());
+            JSObject out = new JSObject();
+            out.put("ok", true);
+            out.put("enabled", true);
+            call.resolve(out);
+        } catch (Throwable t) {
+            call.reject("后台监听设置失败：" + t.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void clearWatchTarget(PluginCall call) {
+        try {
+            RelayWatchWorker.clear(getContext());
+            JSObject out = new JSObject();
+            out.put("ok", true);
+            call.resolve(out);
+        } catch (Throwable t) {
+            call.reject("后台监听取消失败：" + t.getMessage());
+        }
+    }
+
+    @PluginMethod
     public void cancelLocalNotification(PluginCall call) {
         try {
             String rawId = call.getString("id", "");

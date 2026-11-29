@@ -161,6 +161,11 @@ interface NativeDeviceBridgePlugin {
   cancelLocalNotification(options: {
     id: string;
   }): Promise<{ ok: boolean; notificationId?: number }>;
+  setWatchTarget(options: {
+    url: string;
+    sessionId: string;
+  }): Promise<{ ok: boolean; enabled?: boolean }>;
+  clearWatchTarget(): Promise<{ ok: boolean }>;
 }
 
 const NativeDeviceBridge = registerPlugin<NativeDeviceBridgePlugin>('DeviceBridge');
@@ -506,6 +511,27 @@ export async function scheduleLocalDeviceNotification(options: {
     return true;
   } catch {
     return false;
+  }
+}
+
+/** 让原生前台服务在后台盯着这个会话，回合结束后弹本地通知。 */
+export async function setNativeWatchTarget(url: string, sessionId: string): Promise<boolean> {
+  if (!hasNativeDeviceBridge()) return false;
+  if (!url.trim() || !sessionId.trim()) return false;
+  try {
+    const res = await NativeDeviceBridge.setWatchTarget({ url: url.trim(), sessionId: sessionId.trim() });
+    return Boolean(res?.ok);
+  } catch {
+    return false;
+  }
+}
+
+export async function clearNativeWatchTarget(): Promise<void> {
+  if (!hasNativeDeviceBridge()) return;
+  try {
+    await NativeDeviceBridge.clearWatchTarget();
+  } catch {
+    // ignore on older APKs
   }
 }
 

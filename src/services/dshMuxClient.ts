@@ -1373,11 +1373,33 @@ interface FollowRecordEvent {
   data?: {
     turn?: number;
     step?: number;
+    target?: string;
+    inserted?: Array<{ content?: Array<{ type?: string; text?: string }> }>;
     message?: {
       role?: string;
       content?: Array<{ type?: string; text?: string }>;
     };
   };
+}
+
+/** 用户消息在 agent/inbox/spliced 事件里（target = next-turn）。 */
+function userTextFromEvent(ev: FollowRecordEvent | null | undefined): string {
+  if (!ev?.data) return '';
+  const target = ev.data.target;
+  if (target && target !== 'next-turn') return '';
+  const inserted = ev.data.inserted;
+  if (!Array.isArray(inserted)) return '';
+  const texts: string[] = [];
+  for (const item of inserted) {
+    const blocks = item?.content;
+    if (!Array.isArray(blocks)) continue;
+    for (const block of blocks) {
+      if (block && block.type === 'text' && typeof block.text === 'string') {
+        texts.push(block.text);
+      }
+    }
+  }
+  return stripAutoInjectedHeaders(texts.join('\n')).trim();
 }
 
 function readFollowRecords(raw: unknown): unknown[] {
@@ -1437,6 +1459,19 @@ function extractMessagesFromFollowRecords(
     const type = ev?.type || '';
     if (type === 'turn/start' || type === 'turn/end') {
       flush();
+      continue;
+    }
+    if (type === 'agent/inbox/spliced') {
+      const userText = userTextFromEvent(ev);
+      if (userText) {
+        flush();
+        out.push({
+          id: `hist-rec-user-${sessionId || 'session'}-${out.length}`,
+          role: 'user',
+          content: userText,
+          timestamp: formatShortTime(ev?.time),
+        });
+      }
       continue;
     }
     if (type !== 'assistant/message') continue;
