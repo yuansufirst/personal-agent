@@ -938,15 +938,15 @@ export default function App() {
   };
 
   // Sync ONLY the current active session's context & messages from cloud (no workspace-wide list fetch, strict deduplication)
-  const handleSyncCurrentSession = async () => {
+  const handleSyncCurrentSession = async (quiet = false) => {
     if (config.mode !== 'dsh-bridge') {
-      showToast('请先连接到云端隧道后再同步会话');
+      if (!quiet) showToast('请先连接到云端隧道后再同步会话');
       return;
     }
 
     const targetRemoteId = (activeSession.remoteSessionId || config.sessionId || '').trim();
     if (!targetRemoteId) {
-      showToast('当前为新建本地会话，发送一条消息后即可同步云端上下文');
+      if (!quiet) showToast('当前为新建本地会话，发送一条消息后即可同步云端上下文');
       return;
     }
 
@@ -955,7 +955,7 @@ export default function App() {
     try {
       const hist = await loadDshSessionHistory(config, targetRemoteId);
       if (hist.length === 0) {
-        showToast('暂未拉取到当前会话云端记录，请确认隧道在线');
+        if (!quiet) showToast('暂未拉取到当前会话云端记录，请确认隧道在线');
         return;
       }
 
@@ -1027,13 +1027,36 @@ export default function App() {
         })
       );
 
-      showToast(`已同步当前会话（${hist.length} 条消息）`);
+      if (!quiet) showToast(`已同步当前会话（${hist.length} 条消息）`);
     } catch {
       showToast('当前会话同步失败，请检查隧道状态');
     } finally {
       setIsLoadingHistory(false);
     }
   };
+
+  // 回到前台时静默同步当前会话，补上后台期间漏掉的回复
+  const syncOnResumeRef = useRef<(quiet?: boolean) => Promise<void>>(async () => {});
+  syncOnResumeRef.current = handleSyncCurrentSession;
+  useEffect(() => {
+    let lastRun = 0;
+    const run = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (config.mode !== 'dsh-bridge') return;
+      const sid = ((activeSession && activeSession.remoteSessionId) || config.sessionId || '').trim();
+      if (!sid) return;
+      const now = Date.now();
+      if (now - lastRun < 2500) return;
+      lastRun = now;
+      void syncOnResumeRef.current(true);
+    };
+    document.addEventListener('visibilitychange', run);
+    window.addEventListener('focus', run);
+    return () => {
+      document.removeEventListener('visibilitychange', run);
+      window.removeEventListener('focus', run);
+    };
+  }, [config.mode, config.sessionId, activeSession]);
 
   const handleBindSessionId = async (remoteSessionId: string) => {
     const clean = remoteSessionId.trim();
