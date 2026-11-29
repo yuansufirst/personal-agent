@@ -26,6 +26,7 @@ import type {
   ConnectionConfig,
   DeviceActionItem,
   DeviceContextConfig,
+  GoalCategory,
   GoalItem,
   HealthConfig,
   HealthDailyLog,
@@ -35,6 +36,7 @@ import type {
   MeshNode,
   QuickMacro,
   ReminderItem,
+  ResearchItem,
   SessionRecord,
   TabKey,
 } from './types/relay';
@@ -49,6 +51,7 @@ import { ChatView } from './components/ChatView';
 import { GoalsView } from './components/GoalsView';
 import { SpaceView } from './components/SpaceView';
 import { ResearchView } from './components/ResearchView';
+import { ResearchLabView } from './components/ResearchLabView';
 import { HealthView } from './components/HealthView';
 import { InPlaceVoiceDock } from './components/InPlaceVoiceDock';
 import {
@@ -64,6 +67,7 @@ import {
   NavFeedsIcon,
   NavGoalsIcon,
   NavHealthIcon,
+  NavLabIcon,
   NavLibraryIcon,
   NavSettingsIcon,
   Plus,
@@ -90,6 +94,7 @@ import {
   buildAppStateContextHeader,
   buildManualAppStateSyncPrompt,
   formatSyncToast,
+  inferGoalCategory,
 } from './services/agentSyncProtocol';
 import {
   mergeSystemCalendarEvents,
@@ -259,6 +264,10 @@ export default function App() {
 
   const [goals, setGoals] = useState<GoalItem[]>(() =>
     loadFromStorage(STORAGE_KEYS.goals, [])
+  );
+
+  const [researchItems, setResearchItems] = useState<ResearchItem[]>(() =>
+    loadFromStorage(STORAGE_KEYS.research, [])
   );
 
   const [healthConfig, setHealthConfig] = useState<HealthConfig>(() =>
@@ -474,6 +483,10 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem(STORAGE_KEYS.goals, JSON.stringify(goals));
   }, [goals]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.research, JSON.stringify(researchItems));
+  }, [researchItems]);
 
   useEffect(() => {
     inPlaceTranscriptRef.current = inPlaceTranscript;
@@ -897,6 +910,104 @@ export default function App() {
     }
   };
 
+  // Sync ONLY the current active session's context & messages from cloud (no workspace-wide list fetch, strict deduplication)
+  const handleSyncCurrentSession = async () => {
+    if (config.mode !== 'dsh-bridge') {
+      showToast('请先连接到云端隧道后再同步会话');
+      return;
+    }
+
+    const targetRemoteId = (activeSession.remoteSessionId || config.sessionId || '').trim();
+    if (!targetRemoteId) {
+      showToast('当前为新建本地会话，发送一条消息后即可同步云端上下文');
+      return;
+    }
+
+    if (isLoadingHistory) return;
+    setIsLoadingHistory(true);
+    try {
+      const hist = await loadDshSessionHistory(config, targetRemoteId);
+      if (hist.length === 0) {
+        showToast('暂未拉取到当前会话云端记录，请确认隧道在线');
+        return;
+      }
+
+      ingestCardsFromRemoteHistory(hist);
+
+      const normalizeFp = (role: string, content: string) =>
+        `${role}:${content.replace(/\s+/g, ' ').trim().slice(0, 140)}`;
+
+      setSessions((prev) =>
+        prev.map((s) => {
+          if (s.id !== activeSession.id) return s;
+
+          // Reconcile remote history against local messages without creating duplicates,
+          // while preserving any local-only metadata (attachments / cards / thinking traces).
+          const localByFp = new Map<string, ChatMessage[]>();
+          for (const localMsg of s.messages) {
+            const fp = normalizeFp(localMsg.role, localMsg.content);
+            const bucket = localByFp.get(fp) || [];
+            bucket.push(localMsg);
+            localByFp.set(fp, bucket);
+          }
+
+          const merged: ChatMessage[] = [];
+          const seenKeys = new Set<string>();
+
+          for (const remoteMsg of hist) {
+            const fp = normalizeFp(remoteMsg.role, remoteMsg.content);
+            const localMatches = localByFp.get(fp);
+            const matchedLocal = localMatches && localMatches.length > 0 ? localMatches.shift() : undefined;
+
+            const candidate: ChatMessage = matchedLocal
+              ? {
+                  ...remoteMsg,
+                  id: matchedLocal.id,
+                  timestamp: matchedLocal.timestamp || remoteMsg.timestamp,
+                  attachments:
+                    remoteMsg.attachments && remoteMsg.attachments.length > 0
+                      ? remoteMsg.attachments
+                      : matchedLocal.attachments,
+                  cards:
+                    remoteMsg.cards && remoteMsg.cards.length > 0
+                      ? remoteMsg.cards
+                      : matchedLocal.cards,
+                  thinking: remoteMsg.thinking || matchedLocal.thinking,
+                  toolSteps:
+                    remoteMsg.toolSteps && remoteMsg.toolSteps.length > 0
+                      ? remoteMsg.toolSteps
+                      : matchedLocal.toolSteps,
+                  streaming: false,
+                }
+              : { ...remoteMsg, streaming: false };
+
+            const dedupKey = `${candidate.role}:${candidate.content.replace(/\s+/g, ' ').trim()}`;
+            if (seenKeys.has(dedupKey) && merged.length > 0 && merged[merged.length - 1].role === candidate.role) {
+              continue;
+            }
+            seenKeys.add(dedupKey);
+            merged.push(candidate);
+          }
+
+          return {
+            ...s,
+            remoteSessionId: targetRemoteId,
+            source: 'remote',
+            updatedAt: nowTimeString(),
+            messages: merged,
+            historyLoaded: true,
+          };
+        })
+      );
+
+      showToast(`已同步当前会话（${hist.length} 条消息）`);
+    } catch {
+      showToast('当前会话同步失败，请检查隧道状态');
+    } finally {
+      setIsLoadingHistory(false);
+    }
+  };
+
   const handleBindSessionId = async (remoteSessionId: string) => {
     const clean = remoteSessionId.trim();
     if (!clean) return;
@@ -1224,6 +1335,10 @@ export default function App() {
   };
 
   const handleSelectLibraryPopover = (dest: LibraryPopoverDestination) => {
+    if (dest === 'research') {
+      setActiveTab('lab');
+      return;
+    }
     if (dest === 'health') {
       setActiveTab('health');
       return;
@@ -1243,15 +1358,17 @@ export default function App() {
   };
 
   const activeLibraryPopoverDest: LibraryPopoverDestination | null =
-    activeTab === 'health'
-      ? 'health'
-      : activeTab === 'space'
-        ? spaceSubTab === 'environment'
-          ? 'devices'
-          : spaceSubTab === 'library'
-            ? 'files'
-            : 'phone'
-        : null;
+    activeTab === 'lab'
+      ? 'research'
+      : activeTab === 'health'
+        ? 'health'
+        : activeTab === 'space'
+          ? spaceSubTab === 'environment'
+            ? 'devices'
+            : spaceSubTab === 'library'
+              ? 'files'
+              : 'phone'
+          : null;
 
   const handleStopStreaming = () => {
     if (abortRef.current) {
@@ -1425,11 +1542,17 @@ export default function App() {
   };
 
   // Goals handlers
-  const handleAddGoal = (title: string, notes: string, milestones: string[]) => {
+  const handleAddGoal = (
+    title: string,
+    notes: string,
+    milestones: string[],
+    category?: GoalCategory
+  ) => {
     const newGoal: GoalItem = {
       id: `goal-${Date.now()}`,
       title,
       notes: notes || undefined,
+      category: category || inferGoalCategory({ title, notes }),
       status: 'active',
       updatedAt: nowTimeString(),
       milestones: milestones.map((text, idx) => ({
@@ -1439,6 +1562,38 @@ export default function App() {
       })),
     };
     setGoals((prev) => [newGoal, ...prev]);
+  };
+
+  // Research Lab handlers
+  const handleAddResearchItem = (item: Omit<ResearchItem, 'id' | 'updatedAt'>) => {
+    const created: ResearchItem = {
+      ...item,
+      id: `res-${Date.now()}`,
+      updatedAt: nowTimeString(),
+    };
+    setResearchItems((prev) => [created, ...prev]);
+  };
+
+  const handleUpdateResearchItem = (id: string, patch: Partial<ResearchItem>) => {
+    setResearchItems((prev) =>
+      prev.map((it) => (it.id === id ? { ...it, ...patch, updatedAt: nowTimeString() } : it))
+    );
+  };
+
+  const handleDeleteResearchItem = (id: string) => {
+    setResearchItems((prev) => prev.filter((it) => it.id !== id));
+    showToast('已删除科研条目');
+  };
+
+  const handleAskAboutResearchItem = (item: ResearchItem) => {
+    const lines = [
+      `关于我的科研条目「${item.title}」（${item.category} · 进度 ${item.progress}%）：`,
+      item.venueOrSource ? `来源/仓库：${item.venueOrSource}` : '',
+      item.notes ? `当前笔记：${item.notes}` : '',
+      '请帮我梳理下一步实验或文献研读建议，并给出关键关注点。',
+    ].filter(Boolean);
+    setActiveTab('chat');
+    void handleSendMessage(lines.join('\n'));
   };
 
   const handleToggleMilestone = (goalId: string, milestoneId: string) => {
@@ -1862,6 +2017,7 @@ export default function App() {
     { key: 'chat', label: 'Main chat', Icon: NavChatIcon },
     { key: 'research', label: 'Feeds', Icon: NavFeedsIcon, badge: activeFeedsCount },
     { key: 'goals', label: 'Goals', Icon: NavGoalsIcon, badge: pendingGoalsOrReminders },
+    { key: 'lab', label: 'Research', Icon: NavLabIcon },
     { key: 'health', label: 'Health', Icon: NavHealthIcon },
     { key: 'space', label: 'Library', Icon: NavLibraryIcon },
   ];
@@ -1989,14 +2145,15 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => void handleRefreshSessions(false)}
-                  disabled={isLoadingSessions}
-                  aria-label="同步"
+                  onClick={() => void handleSyncCurrentSession()}
+                  disabled={isLoadingHistory}
+                  aria-label="同步当前会话"
+                  title="同步当前会话上下文"
                   className="flex h-7 w-7 items-center justify-center rounded-full text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-950 disabled:opacity-50 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
                 >
                   <ArrowsClockwise
                     weight="regular"
-                    className={`h-3.5 w-3.5 ${isLoadingSessions ? 'animate-spin' : ''}`}
+                    className={`h-3.5 w-3.5 ${isLoadingHistory ? 'animate-spin' : ''}`}
                   />
                 </button>
               </>
@@ -2218,6 +2375,8 @@ export default function App() {
             onSelectSession={handleSelectSession}
             onDeleteSession={handleDeleteSession}
             onRefreshSessions={() => void handleRefreshSessions(false)}
+            onSyncCurrentSession={() => void handleSyncCurrentSession()}
+            isSyncingCurrentSession={isLoadingHistory}
             onBindSessionId={(id) => void handleBindSessionId(id)}
             onOpenSettings={() => setSettingsOpen(true)}
             onOpenDrawer={() => setDrawerOpen(true)}
@@ -2370,6 +2529,29 @@ export default function App() {
             onShowToast={showToast}
           />
         </div>
+
+        {/* Panel 6: Research Lab */}
+        <div
+          aria-hidden={activeTab !== 'lab'}
+          className={`absolute inset-0 h-full overflow-y-auto transition-opacity duration-150 ${
+            activeTab === 'lab'
+              ? 'visible opacity-100 z-10'
+              : 'invisible pointer-events-none opacity-0 z-0'
+          }`}
+        >
+          <ResearchLabView
+            items={researchItems}
+            agentProfile={agentProfile}
+            isVoiceActive={isInPlaceVoiceActive}
+            onOpenDrawer={() => setDrawerOpen(true)}
+            onTapAvatar={handleTapAvatarInPlace}
+            onAddItem={handleAddResearchItem}
+            onUpdateItem={handleUpdateResearchItem}
+            onDeleteItem={handleDeleteResearchItem}
+            onAskAgent={handleAskAboutResearchItem}
+            onShowToast={showToast}
+          />
+        </div>
       </main>
 
       {/* Global In-Place Voice Bar & Mini AI Reply (shown directly on current non-chat tab) */}
@@ -2412,7 +2594,10 @@ export default function App() {
           {mobileBottomItems.map(({ key, label, Icon }) => {
             const isLibraryBtn = key === 'space';
             const active = isLibraryBtn
-              ? libraryPopoverOpen || activeTab === 'space' || activeTab === 'health'
+              ? libraryPopoverOpen ||
+                activeTab === 'space' ||
+                activeTab === 'health' ||
+                activeTab === 'lab'
               : !libraryPopoverOpen && activeTab === key;
             return (
               <motion.button

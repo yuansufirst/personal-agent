@@ -1312,6 +1312,55 @@ export async function listDshSessions(config: ConnectionConfig): Promise<RemoteS
   return Array.from(found.values());
 }
 
+function stripAutoInjectedHeaders(text: string): string {
+  let out = text;
+  // Strip hidden auto-prepended Relay App state sync and device context headers
+  const appHeaderRe = /^\[Relay App 自动状态同步[^\]]*\][\s\S]*?\n---\n/i;
+  if (appHeaderRe.test(out)) {
+    out = out.replace(appHeaderRe, '');
+  }
+  const devHeaderRe = /^\[(?:设备实时上下文|手机实时上下文|Relay 设备上下文)[^\]]*\][\s\S]*?\n---\n/i;
+  if (devHeaderRe.test(out)) {
+    out = out.replace(devHeaderRe, '');
+  }
+  return out.trim();
+}
+
+function normalizeMessageFingerprint(text: string): string {
+  return text.replace(/\s+/g, ' ').trim().slice(0, 140);
+}
+
+function inspectSnapshotStatus(raw: unknown, depth = 0): 'idle' | 'busy' | 'unknown' {
+  if (!raw || typeof raw !== 'object' || depth > 5) return 'unknown';
+  const obj = raw as Record<string, unknown>;
+  for (const field of ['status', 'state', 'runState', 'turnState', 'phase']) {
+    const val = typeof obj[field] === 'string' ? String(obj[field]).toLowerCase() : '';
+    if (!val) continue;
+    if (val === 'idle' || val === 'ready' || val === 'completed' || val === 'done') return 'idle';
+    if (
+      val === 'running' ||
+      val === 'busy' ||
+      val === 'streaming' ||
+      val === 'thinking' ||
+      val === 'active' ||
+      val === 'in_progress' ||
+      val === 'pending'
+    ) {
+      return 'busy';
+    }
+  }
+  if (typeof obj.isBusy === 'boolean') return obj.isBusy ? 'busy' : 'idle';
+  if (typeof obj.isRunning === 'boolean') return obj.isRunning ? 'busy' : 'idle';
+  if (typeof obj.activeTurn === 'object' && obj.activeTurn !== null) return 'busy';
+  for (const key of ['session', 'snapshot', 'data', 'payload', 'value', 'result']) {
+    if (obj[key] && typeof obj[key] === 'object') {
+      const nested = inspectSnapshotStatus(obj[key], depth + 1);
+      if (nested !== 'unknown') return nested;
+    }
+  }
+  return 'unknown';
+}
+
 function extractHistoryMessagesFromSnapshot(
   raw: unknown,
   serverUrl?: string,
@@ -1322,20 +1371,24 @@ function extractHistoryMessagesFromSnapshot(
 
   const pushMsg = (
     role: 'user' | 'assistant',
-    text: string,
+    rawText: string,
     ts?: unknown,
     idx?: number,
-    attachments?: ChatAttachment[]
+    attachments?: ChatAttachment[],
+    stableId?: string
   ) => {
-    const trimmed = text.trim();
+    const cleanedInput = role === 'user' ? stripAutoInjectedHeaders(rawText) : rawText;
+    const trimmed = cleanedInput.trim();
     const hasAtts = Boolean(attachments && attachments.length > 0);
     if (!trimmed && !hasAtts) return;
-    const dedup = `${role}:${trimmed.slice(0, 60)}:${idx ?? results.length}:${attachments?.length || 0}`;
-    if (seenKeys.has(dedup)) return;
-    seenKeys.add(dedup);
+    const dedupKey = stableId
+      ? `id:${role}:${stableId}`
+      : `${role}:${normalizeMessageFingerprint(trimmed)}:${idx ?? results.length}:${attachments?.length || 0}`;
+    if (seenKeys.has(dedupKey)) return;
+    seenKeys.add(dedupKey);
     const parsed = role === 'assistant' ? extractRelayCards(trimmed) : { cleanText: trimmed, cards: [] };
     results.push({
-      id: `hist-${role}-${results.length}-${Date.now().toString(36)}`,
+      id: stableId || `hist-${role}-${results.length}-${Date.now().toString(36)}`,
       role,
       content: parsed.cleanText || trimmed,
       cards: parsed.cards.length > 0 ? parsed.cards : undefined,
@@ -1345,7 +1398,7 @@ function extractHistoryMessagesFromSnapshot(
   };
 
   const walk = (node: unknown, depth = 0) => {
-    if (!node || depth > 6) return;
+    if (!node || depth > 7) return;
     if (Array.isArray(node)) {
       node.forEach((entry, i) => {
         if (!entry || typeof entry !== 'object') return;
@@ -1365,18 +1418,67 @@ function extractHistoryMessagesFromSnapshot(
           (typeof inner.type === 'string' && inner.type) ||
           (typeof inner.kind === 'string' && inner.kind) ||
           '';
-        const roleRaw =
-          (typeof inner.role === 'string' && inner.role) ||
+
+        // Support turn objects with paired prompt/response or user/assistant fields
+        if (
+          !inner.role &&
+          (obj.prompt !== undefined || obj.userMessage !== undefined || obj.assistantMessage !== undefined)
+        ) {
+          const userPart = obj.userMessage ?? obj.prompt ?? obj.input;
+          const asstPart = obj.assistantMessage ?? obj.response ?? obj.reply ?? obj.output;
+          if (userPart) {
+            const uText =
+              typeof userPart === 'string'
+                ? userPart
+                : extractTextParts((userPart as Record<string, unknown>).content ?? userPart);
+            if (uText) {
+              pushMsg('user', uText, obj.createdAt ?? obj.timestamp, i * 2);
+            }
+          }
+          if (asstPart) {
+            const aText =
+              typeof asstPart === 'string'
+                ? asstPart
+                : extractTextParts((asstPart as Record<string, unknown>).content ?? asstPart);
+            const aAtts = extractMediaAttachments(asstPart, serverUrl, sessionId);
+            if (aText || aAtts.length > 0) {
+              pushMsg('assistant', aText, obj.updatedAt ?? obj.completedAt ?? obj.timestamp, i * 2 + 1, aAtts);
+            }
+          }
+          if (userPart || asstPart) return;
+        }
+
+        const rawRole =
+          (typeof inner.role === 'string' && inner.role.toLowerCase()) ||
+          (typeof inner.sender === 'string' && inner.sender.toLowerCase()) ||
           (type.startsWith('user') ? 'user' : type.startsWith('assistant') ? 'assistant' : '');
 
-        if (roleRaw === 'user' || roleRaw === 'assistant') {
+        const normalizedRole: 'user' | 'assistant' | '' =
+          rawRole === 'user' || rawRole === 'human'
+            ? 'user'
+            : rawRole === 'assistant' || rawRole === 'model' || rawRole === 'agent'
+              ? 'assistant'
+              : '';
+
+        if (normalizedRole) {
           const text =
             extractTextParts(inner.content) ||
             (typeof inner.text === 'string' ? inner.text : '') ||
             (dataObj ? extractTextParts(dataObj.content) : '') ||
             extractTextParts(inner.parts);
           const atts = extractMediaAttachments(inner, serverUrl, sessionId);
-          pushMsg(roleRaw, text, inner.createdAt ?? inner.timestamp ?? obj.timestamp, i, atts);
+          const stableId =
+            (typeof inner.id === 'string' && inner.id) ||
+            (typeof obj.id === 'string' && obj.id) ||
+            undefined;
+          pushMsg(
+            normalizedRole,
+            text,
+            inner.createdAt ?? inner.timestamp ?? obj.timestamp,
+            i,
+            atts,
+            stableId
+          );
           return;
         }
         walk(entry, depth + 1);
@@ -1386,7 +1488,21 @@ function extractHistoryMessagesFromSnapshot(
 
     if (typeof node !== 'object') return;
     const obj = node as Record<string, unknown>;
-    for (const key of ['messages', 'entries', 'events', 'turns', 'history', 'items', 'snapshot', 'session', 'data', 'payload', 'value']) {
+    for (const key of [
+      'messages',
+      'entries',
+      'events',
+      'turns',
+      'history',
+      'items',
+      'snapshot',
+      'session',
+      'transcript',
+      'data',
+      'payload',
+      'value',
+      'result',
+    ]) {
       if (obj[key]) {
         walk(obj[key], depth + 1);
       }
@@ -1397,9 +1513,28 @@ function extractHistoryMessagesFromSnapshot(
   return results;
 }
 
+function mergeHistoryLists(existing: ChatMessage[], incoming: ChatMessage[]): ChatMessage[] {
+  if (incoming.length === 0) return existing;
+  if (existing.length === 0) return incoming;
+  // If incoming is already a fuller snapshot containing at least as many messages, prefer it
+  if (incoming.length >= existing.length) return incoming;
+  const merged = [...existing];
+  const seen = new Set(
+    merged.map((m) => `${m.role}:${normalizeMessageFingerprint(m.content)}:${m.attachments?.length || 0}`)
+  );
+  for (const m of incoming) {
+    const key = `${m.role}:${normalizeMessageFingerprint(m.content)}:${m.attachments?.length || 0}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(m);
+    }
+  }
+  return merged;
+}
+
 /**
  * Loads historical messages for a specific remote sessionId by reading the initial
- * `session/follow` snapshot (or HTTP `session/get` if available).
+ * `session/follow` snapshot (with multi-frame accumulation) or HTTP unary fallbacks.
  */
 export async function loadDshSessionHistory(
   config: ConnectionConfig,
@@ -1414,11 +1549,13 @@ export async function loadDshSessionHistory(
       let done = false;
       let ws: DshWebSocketLike | null = null;
       let collected: ChatMessage[] = [];
+      let settleDebounce = 0;
 
       const finish = () => {
         if (done) return;
         done = true;
         window.clearTimeout(timer);
+        window.clearTimeout(settleDebounce);
         if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
           try {
             ws.close(1000, 'history-loaded');
@@ -1429,7 +1566,8 @@ export async function loadDshSessionHistory(
         resolve(collected);
       };
 
-      const timer = window.setTimeout(finish, 3200);
+      // Give Cloudflare Tunnel + larger histories up to 7s to deliver opening snapshot frames
+      const timer = window.setTimeout(finish, 7000);
 
       try {
         ws = createDshWebSocket(wsUrl);
@@ -1456,8 +1594,12 @@ export async function loadDshSessionHistory(
             onItem: (item) => {
               const msgs = extractHistoryMessagesFromSnapshot(item, config.serverUrl, cleanId);
               if (msgs.length > 0) {
-                collected = msgs;
-                window.setTimeout(finish, 150);
+                collected = mergeHistoryLists(collected, msgs);
+                window.clearTimeout(settleDebounce);
+                settleDebounce = window.setTimeout(finish, 450);
+              } else if (inspectSnapshotStatus(item) === 'idle' && collected.length > 0) {
+                window.clearTimeout(settleDebounce);
+                settleDebounce = window.setTimeout(finish, 180);
               }
             },
             onEnd: finish,
@@ -1473,19 +1615,34 @@ export async function loadDshSessionHistory(
     if (fromWs.length > 0) return fromWs;
   }
 
-  try {
-    const res = await callDshHttpUnary(config, 'session/get', {
-      request: { sessionId: cleanId },
-    });
-    return extractHistoryMessagesFromSnapshot(res, config.serverUrl, cleanId);
-  } catch {
-    return [];
+  const httpCandidates: Array<{ endpoint: string; body: Record<string, unknown> }> = [
+    { endpoint: 'session/get', body: { request: { sessionId: cleanId } } },
+    {
+      endpoint: 'session/get',
+      body: { request: { address: { kind: 'session', sessionId: cleanId } } },
+    },
+    { endpoint: 'session/history', body: { request: { sessionId: cleanId } } },
+    { endpoint: 'session/messages', body: { request: { sessionId: cleanId } } },
+    { endpoint: 'session/snapshot', body: { request: { sessionId: cleanId } } },
+  ];
+
+  for (const candidate of httpCandidates) {
+    try {
+      const res = await callDshHttpUnary(config, candidate.endpoint, candidate.body, undefined, 10000);
+      const msgs = extractHistoryMessagesFromSnapshot(res, config.serverUrl, cleanId);
+      if (msgs.length > 0) return msgs;
+    } catch {
+      // Try next candidate
+    }
   }
+
+  return [];
 }
 
 export interface StreamDshOptions {
   attachments?: ChatAttachment[];
   sessionIdOverride?: string;
+  existingHistory?: ChatMessage[];
   onSessionResolved?: (sessionId: string) => void;
 }
 
@@ -2076,6 +2233,8 @@ export function streamDshMuxReply(
     let settled = false;
     let wsOpened = false;
     let diagnosingError = false;
+    let promptSubmitted = false;
+    let resolvedSessionId = '';
     let accumulated = '';
     let accumulatedThinking = '';
     const toolStepsMap = new Map<string, AgentToolStep>();
@@ -2086,7 +2245,22 @@ export function streamDshMuxReply(
     let mux: SingleTurnMuxHelper | null = null;
     let followStreamId: string | null = null;
     let sawPostPromptEvent = false;
-    const recentRawFrames: string[] = [];
+    let reconnectAttempts = 0;
+    const MAX_RECONNECT_ATTEMPTS = 12;
+    let reconnectTimer = 0;
+    let connectTimer = 0;
+    let lastDeltaChunk = '';
+    let lastDeltaAt = 0;
+
+    // Pre-turn baseline for strict deduplicated recovery if WS disconnects mid-turn
+    const localPriorAssistant = (options?.existingHistory || []).filter(
+      (m) => m.role === 'assistant' && m.content.trim().length > 0
+    );
+    let baselineAssistantCount = localPriorAssistant.length;
+    let baselineLastAssistantSig =
+      localPriorAssistant.length > 0
+        ? normalizeMessageFingerprint(localPriorAssistant[localPriorAssistant.length - 1].content)
+        : '';
 
     const appendReceivedAttachments = (atts?: ChatAttachment[]) => {
       if (!atts || atts.length === 0) return false;
@@ -2109,7 +2283,9 @@ export function streamDshMuxReply(
       );
       onChunk({
         text: done
-          ? cleanText || accumulated || (receivedAttachments.length > 0 ? '已为你发送以下文件：' : '（Agent 已完成本轮回复）')
+          ? cleanText ||
+            accumulated ||
+            (receivedAttachments.length > 0 ? '已为你发送以下文件：' : '（Agent 已完成本轮回复）')
           : cleanText,
         cards,
         syncPayloads: syncPayloads.length > 0 ? syncPayloads : undefined,
@@ -2121,19 +2297,33 @@ export function streamDshMuxReply(
       });
     };
 
-    const cleanup = () => {
+    const closeActiveSocket = () => {
       window.clearTimeout(connectTimer);
-      window.clearTimeout(idleTimer);
       if (mux && followStreamId) {
         mux.cancelStream(followStreamId);
       }
-      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-        try {
-          ws.close(1000, 'turn-complete');
-        } catch {
-          // ignore
+      followStreamId = null;
+      mux = null;
+      if (ws) {
+        const oldWs = ws;
+        ws = null;
+        oldWs.onopen = null;
+        oldWs.onmessage = null;
+        oldWs.onerror = null;
+        oldWs.onclose = null;
+        if (oldWs.readyState === WebSocket.OPEN || oldWs.readyState === WebSocket.CONNECTING) {
+          try {
+            oldWs.close(1000, 'turn-complete');
+          } catch {
+            // ignore
+          }
         }
       }
+    };
+
+    const cleanup = () => {
+      window.clearTimeout(reconnectTimer);
+      closeActiveSocket();
     };
 
     const fail = (err: Error) => {
@@ -2162,37 +2352,347 @@ export function streamDshMuxReply(
       );
     }
 
-    let connectTimer = 0;
-
     const mediaAttachments = (options?.attachments || []).filter(
       (att) => !att.textContent && Boolean(att.rawFile || att.base64Data || att.dataUrl)
     );
     const hasMedia = mediaAttachments.length > 0;
     const allImages = hasMedia && mediaAttachments.every((a) => a.mimeType.startsWith('image/'));
     let lastUploadDiagnostic = '';
-    let idleTimer = window.setTimeout(() => {}, 0);
-    let currentIdleMs = hasMedia ? 120000 : 60000;
 
-    const resetIdleTimer = (ms = hasMedia ? 120000 : 60000) => {
-      currentIdleMs = ms;
-      window.clearTimeout(idleTimer);
-      idleTimer = window.setTimeout(() => {
+    /**
+     * Checks a remote snapshot/history list against our pre-turn baseline and
+     * applies any newer assistant reply idempotently (replacing `accumulated` instead of appending).
+     */
+    const reconcileRecoveredHistory = (
+      msgs: ChatMessage[],
+      snapshotStatus: 'idle' | 'busy' | 'unknown'
+    ): boolean => {
+      const assistantMsgs = msgs.filter(
+        (m) => m.role === 'assistant' && (m.content.trim().length > 0 || (m.attachments?.length ?? 0) > 0)
+      );
+      if (assistantMsgs.length === 0) return false;
+      const latest = assistantMsgs[assistantMsgs.length - 1];
+      const latestSig = normalizeMessageFingerprint(latest.content);
+      const isNewReply =
+        assistantMsgs.length > baselineAssistantCount ||
+        (latestSig.length > 0 && latestSig !== baselineLastAssistantSig);
+
+      if (!isNewReply) return false;
+
+      // Replace authoritatively (NEVER +=) so reconnecting never duplicates text
+      if (latest.content && latest.content.length >= accumulated.length) {
+        accumulated = latest.content;
+      } else if (latest.content && !accumulated) {
+        accumulated = latest.content;
+      }
+      if (latest.attachments?.length) {
+        appendReceivedAttachments(latest.attachments);
+      }
+
+      if (toolStepsMap.has('relay-reconnect')) {
+        toolStepsMap.set('relay-reconnect', {
+          id: 'relay-reconnect',
+          name: '已自动重连并同步最新回复',
+          status: 'done',
+        });
+      }
+
+      if (snapshotStatus === 'idle') {
+        emitUpdate(true);
+        succeed();
+        return true;
+      }
+      emitUpdate(false);
+      return false;
+    };
+
+    const handleLiveFollowItem = (item: unknown, isReconnectedSocket: boolean) => {
+      if (settled) return;
+      const events = extractFollowEvents(item, config.serverUrl, resolvedSessionId);
+
+      for (const info of events) {
+        if (info.isSnapshot) {
+          const snapMsgs = extractHistoryMessagesFromSnapshot(
+            item,
+            config.serverUrl,
+            resolvedSessionId
+          );
+          if (!promptSubmitted) {
+            // Capture exact server-side baseline BEFORE submitting the new prompt
+            const priorAsst = snapMsgs.filter(
+              (m) => m.role === 'assistant' && m.content.trim().length > 0
+            );
+            if (priorAsst.length > 0) {
+              baselineAssistantCount = Math.max(baselineAssistantCount, priorAsst.length);
+              baselineLastAssistantSig = normalizeMessageFingerprint(
+                priorAsst[priorAsst.length - 1].content
+              );
+            }
+          } else if (isReconnectedSocket) {
+            const snapStatus = inspectSnapshotStatus(item);
+            if (reconcileRecoveredHistory(snapMsgs, snapStatus)) {
+              return;
+            }
+            // If server says idle after reconnect but snapshot omitted inline history, fetch once via history loader
+            if (snapStatus === 'idle') {
+              void loadDshSessionHistory(config, resolvedSessionId).then((hist) => {
+                if (settled) return;
+                if (!reconcileRecoveredHistory(hist, 'idle') && (accumulated || receivedAttachments.length > 0)) {
+                  emitUpdate(true);
+                  succeed();
+                }
+              });
+            }
+          }
+          continue;
+        }
+
+        if (!sawPostPromptEvent) continue;
+
+        if (info.error) {
+          fail(new Error(`Agent 执行出错：${info.error}`));
+          return;
+        }
+        if (info.attachments && appendReceivedAttachments(info.attachments)) {
+          emitUpdate(false);
+        }
+        if (info.reasoningDelta) {
+          accumulatedThinking += info.reasoningDelta;
+          emitUpdate(false);
+        }
+        if (info.toolStep) {
+          const prev = toolStepsMap.get(info.toolStep.id);
+          toolStepsMap.set(info.toolStep.id, {
+            id: info.toolStep.id,
+            name: info.toolStep.name || prev?.name || 'tool',
+            status: info.toolStep.status,
+            detail: info.toolStep.detail ?? prev?.detail,
+            output: info.toolStep.output ?? prev?.output,
+          });
+          emitUpdate(false);
+        }
+        if (info.delta) {
+          const now = performance.now();
+          // Guard against immediate duplicate frame replay right around reconnect
+          if (
+            info.delta === lastDeltaChunk &&
+            now - lastDeltaAt < 120 &&
+            accumulated.endsWith(info.delta)
+          ) {
+            continue;
+          }
+          lastDeltaChunk = info.delta;
+          lastDeltaAt = now;
+          accumulated += info.delta;
+          emitUpdate(false);
+        } else if (info.fullText) {
+          // Authoritative full text frame replaces accumulated cleanly (zero duplication)
+          accumulated = info.fullText;
+          emitUpdate(Boolean(info.done));
+        }
+        if (
+          info.done ||
+          (info.idleSignal && (accumulated.length > 0 || receivedAttachments.length > 0))
+        ) {
+          if (toolStepsMap.has('relay-reconnect')) {
+            toolStepsMap.set('relay-reconnect', {
+              id: 'relay-reconnect',
+              name: '已自动重连',
+              status: 'done',
+            });
+          }
+          emitUpdate(true);
+          succeed();
+          return;
+        }
+      }
+    };
+
+    const scheduleReconnect = (closeHint?: string) => {
+      if (settled || signal?.aborted || !promptSubmitted || !resolvedSessionId) return;
+
+      closeActiveSocket();
+
+      if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+        // Final attempt to pull completed reply via HTTP/WS history before giving up
+        void loadDshSessionHistory(config, resolvedSessionId).then((hist) => {
+          if (settled) return;
+          if (reconcileRecoveredHistory(hist, 'idle')) return;
+          if (accumulated || receivedAttachments.length > 0) {
+            emitUpdate(true);
+            succeed();
+          } else {
+            fail(
+              new Error(
+                `连接多次中断且未能恢复回复${closeHint ? `（${closeHint}）` : ''}，可点击顶部同步按钮拉取当前会话最新消息。`
+              )
+            );
+          }
+        });
+        return;
+      }
+
+      reconnectAttempts += 1;
+      const delayMs = Math.min(8000, 1200 + reconnectAttempts * 900);
+      toolStepsMap.set('relay-reconnect', {
+        id: 'relay-reconnect',
+        name: `连接波动，自动重连中 (${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})`,
+        status: 'running',
+        detail: '正在等待云端 Agent 思考与执行，不会重复发送消息',
+      });
+      emitUpdate(false);
+
+      reconnectTimer = window.setTimeout(() => {
+        if (settled || signal?.aborted) return;
+        openFollowSocket(true);
+      }, delayMs);
+    };
+
+    const openFollowSocket = (isReconnect: boolean, onFirstOpen?: () => Promise<void>) => {
+      if (settled || signal?.aborted) return;
+
+      connectTimer = window.setTimeout(() => {
+        if (isReconnect) {
+          scheduleReconnect('重连握手超时');
+        } else {
+          fail(
+            new Error(
+              `连接 ${wsUrl} 超时（15s），请确认 Cloudflare Tunnel 域名可达且 WebSocket 转发正常。`
+            )
+          );
+        }
+      }, 15000);
+
+      let socket: DshWebSocketLike;
+      try {
+        socket = createDshWebSocket(wsUrl);
+      } catch (err) {
+        window.clearTimeout(connectTimer);
+        if (isReconnect) {
+          scheduleReconnect('重连地址异常');
+        } else {
+          fail(new Error(`WebSocket 地址无效：${err instanceof Error ? err.message : wsUrl}`));
+        }
+        return;
+      }
+      ws = socket;
+
+      socket.onopen = async () => {
+        if (settled || ws !== socket) return;
+        wsOpened = true;
+        window.clearTimeout(connectTimer);
+        mux = new SingleTurnMuxHelper(socket);
+
+        const followArgs: Record<string, unknown> = {
+          request: {
+            address: {
+              kind: 'session',
+              sessionId: resolvedSessionId,
+            },
+            assistantStream: true,
+          },
+        };
+
+        followStreamId = mux.openStream('session/follow', followArgs, {
+          onItem: (item) => {
+            if (isReconnect && reconnectAttempts > 0) {
+              // Reset attempt counter once we receive live frames again
+              reconnectAttempts = 0;
+              if (toolStepsMap.has('relay-reconnect')) {
+                toolStepsMap.set('relay-reconnect', {
+                  id: 'relay-reconnect',
+                  name: '已自动重连，继续接收回复',
+                  status: 'done',
+                });
+                emitUpdate(false);
+              }
+            }
+            handleLiveFollowItem(item, isReconnect);
+          },
+          onEnd: () => {
+            if (settled) return;
+            if (accumulated || receivedAttachments.length > 0) {
+              emitUpdate(true);
+              succeed();
+            } else if (promptSubmitted) {
+              scheduleReconnect('流已结束');
+            }
+          },
+          onError: (errMsg) => {
+            if (settled) return;
+            if (promptSubmitted) {
+              scheduleReconnect(errMsg);
+            } else if (!accumulated && receivedAttachments.length === 0) {
+              fail(new Error(`订阅会话流 (session/follow) 失败：${errMsg}`));
+            }
+          },
+        });
+
+        if (isReconnect) {
+          // Also proactively check session history right after reconnecting in case the turn already completed
+          window.setTimeout(() => {
+            if (settled || ws !== socket) return;
+            void loadDshSessionHistory(config, resolvedSessionId).then((hist) => {
+              if (settled) return;
+              // Only finalize from history if we haven't received live streaming chunks since reconnect
+              // OR if history already has a longer completed reply beyond baseline
+              const asst = hist.filter((m) => m.role === 'assistant' && m.content.trim().length > 0);
+              if (asst.length > baselineAssistantCount) {
+                const latest = asst[asst.length - 1];
+                const sig = normalizeMessageFingerprint(latest.content);
+                if (sig !== baselineLastAssistantSig && latest.content.length > accumulated.length) {
+                  accumulated = latest.content;
+                  if (latest.attachments?.length) {
+                    appendReceivedAttachments(latest.attachments);
+                  }
+                  emitUpdate(false);
+                }
+              }
+            });
+          }, 900);
+          return;
+        }
+
+        if (onFirstOpen) {
+          try {
+            await onFirstOpen();
+          } catch (err) {
+            fail(err instanceof Error ? err : new Error(String(err)));
+          }
+        }
+      };
+
+      socket.onerror = () => {
+        if (settled || ws !== socket) return;
+        if (!wsOpened && !isReconnect) {
+          diagnosingError = true;
+          window.clearTimeout(connectTimer);
+          void diagnoseWsHandshakeFailure(config.serverUrl, wsUrl).then((detail) => {
+            fail(new Error(detail));
+          });
+        } else if (promptSubmitted) {
+          scheduleReconnect('网络波动');
+        }
+      };
+
+      socket.onclose = (ev) => {
+        if (settled || diagnosingError || ws !== socket) return;
+        if (promptSubmitted) {
+          // Do NOT fail or prematurely truncate long-running Agent turns on WS drop!
+          scheduleReconnect(`code ${ev.code}${ev.reason ? `: ${ev.reason}` : ''}`);
+          return;
+        }
         if (accumulated || receivedAttachments.length > 0) {
           emitUpdate(true);
           succeed();
         } else {
-          const sample =
-            recentRawFrames.length > 0
-              ? ` 期间收到原始帧样本：${recentRawFrames.join(' | ')}`
-              : '';
-          const uploadHint = lastUploadDiagnostic ? `（附件状态：${lastUploadDiagnostic}）` : '';
           fail(
             new Error(
-              `已提交消息到 DeepSeek Harness，但等待流式回复超时（${Math.round(currentIdleMs / 1000)}s）。${uploadHint}${sample}`
+              `WebSocket 连接被关闭（code ${ev.code}${ev.reason ? `: ${ev.reason}` : ''}）。`
             )
           );
         }
-      }, ms);
+      };
     };
 
     const startTurn = async () => {
@@ -2243,10 +2743,10 @@ export function streamDshMuxReply(
           storeSession(cacheKey, sessionId);
         }
 
+        resolvedSessionId = sessionId;
         options?.onSessionResolved?.(sessionId);
 
         // Step 2: Upload binary/image/arbitrary attachments BEFORE opening WS follow
-        // so Cloudflare Tunnel doesn't idle/drop the WebSocket while media is uploading
         const uploadedEntries: UploadedAttachmentEntry[] = [];
         let effectiveAttachments = options?.attachments;
         if (hasMedia) {
@@ -2287,8 +2787,6 @@ export function streamDshMuxReply(
               lastUploadDiagnostic = res.diagnostic || '上传失败';
               const isImage = att.mimeType.startsWith('image/');
               const approxSize = estimateAttachmentBytes(att);
-              // Fail fast on fatal errors (e.g. HTTP 413 / 403 / timeout) OR for non-image binary files / large images (>2MB)
-              // instead of silently attempting doomed inline JSON base64 submission
               if (res.fatal || !isImage || approxSize > 2 * 1024 * 1024) {
                 toolStepsMap.set('relay-upload', {
                   id: 'relay-upload',
@@ -2304,7 +2802,6 @@ export function streamDshMuxReply(
           }
 
           const allUploaded = uploadedEntries.length === mediaAttachments.length;
-          // Only materialize inline base64 when small images fell back to inline submission
           if (!allUploaded && effectiveAttachments) {
             effectiveAttachments = await Promise.all(
               effectiveAttachments.map(async (att) => {
@@ -2332,262 +2829,128 @@ export function streamDshMuxReply(
           throw abortErr;
         }
 
-        // Step 3: Open fresh WS connection and subscribe to `session/follow`
-        connectTimer = window.setTimeout(() => {
-          fail(
-            new Error(
-              `连接 ${wsUrl} 超时（15s），请确认 Cloudflare Tunnel 域名可达且 WebSocket 转发正常。`
-            )
+        // Step 3: Open WS follow stream (no artificial idle timeout) and then submit prompt
+        openFollowSocket(false, async () => {
+          const requestId = mintStreamId();
+          const clientTimeZone = getClientTimeZone();
+          sawPostPromptEvent = true;
+
+          const contentCandidates = buildMultimodalContentCandidates(
+            prompt,
+            effectiveAttachments,
+            uploadedEntries
           );
-        }, 15000);
+          let promptRes: unknown;
+          let lastPromptError: Error | null = null;
 
-        try {
-          ws = createDshWebSocket(wsUrl);
-        } catch (err) {
-          fail(new Error(`WebSocket 地址无效：${err instanceof Error ? err.message : wsUrl}`));
-          return;
-        }
-
-        ws.onopen = async () => {
-          wsOpened = true;
-          window.clearTimeout(connectTimer);
-          resetIdleTimer(hasMedia ? 120000 : 60000);
-          if (!ws) return;
-          mux = new SingleTurnMuxHelper(ws);
-
-          try {
-            const followArgs: Record<string, unknown> = {
-              request: {
-                address: {
-                  kind: 'session',
-                  sessionId,
-                },
-                assistantStream: true,
-              },
+          for (let idx = 0; idx < contentCandidates.length; idx++) {
+            const candidate = contentCandidates[idx];
+            const reqBody: Record<string, unknown> = {
+              requestId: idx === 0 ? requestId : mintStreamId(),
+              sessionId,
+              mode: 'queue',
+              content: candidate.content,
+              clientTimeZone,
+              ...(candidate.submittedAttachments
+                ? { submittedAttachments: candidate.submittedAttachments }
+                : {}),
             };
 
-            followStreamId = mux.openStream('session/follow', followArgs, {
-              onItem: (item) => {
-                resetIdleTimer(hasMedia ? 120000 : 60000);
-                try {
-                  const rawPreview = JSON.stringify(item).slice(0, 320);
-                  if (rawPreview) {
-                    recentRawFrames.push(rawPreview);
-                    if (recentRawFrames.length > 3) recentRawFrames.shift();
-                  }
-                } catch {
-                  // ignore serialization error
-                }
-                const events = extractFollowEvents(item, config.serverUrl, sessionId);
-                for (const info of events) {
-                  if (info.isSnapshot) continue;
-                  if (!sawPostPromptEvent) continue;
+            try {
+              promptRes = await callDshHttpUnary(
+                config,
+                promptEndpoint,
+                { request: reqBody },
+                signal,
+                hasMedia ? 45000 : 25000
+              );
+              lastPromptError = null;
+              break;
+            } catch (promptErr) {
+              if ((promptErr as Error).name === 'AbortError') throw promptErr;
+              const msg = promptErr instanceof Error ? promptErr.message : String(promptErr);
+              lastPromptError = new Error(msg);
 
-                  if (info.error) {
-                    fail(new Error(`Agent 执行出错：${info.error}`));
-                    return;
-                  }
-                  if (info.attachments && appendReceivedAttachments(info.attachments)) {
-                    emitUpdate(false);
-                  }
-                  if (info.reasoningDelta) {
-                    accumulatedThinking += info.reasoningDelta;
-                    emitUpdate(false);
-                  }
-                  if (info.toolStep) {
-                    const prev = toolStepsMap.get(info.toolStep.id);
-                    toolStepsMap.set(info.toolStep.id, {
-                      id: info.toolStep.id,
-                      name: info.toolStep.name || prev?.name || 'tool',
-                      status: info.toolStep.status,
-                      detail: info.toolStep.detail ?? prev?.detail,
-                      output: info.toolStep.output ?? prev?.output,
-                    });
-                    emitUpdate(false);
-                  }
-                  if (info.delta) {
-                    accumulated += info.delta;
-                    emitUpdate(false);
-                  } else if (info.fullText) {
-                    accumulated = info.fullText;
-                    emitUpdate(Boolean(info.done));
-                  }
-                  if (
-                    info.done ||
-                    (info.idleSignal && (accumulated.length > 0 || receivedAttachments.length > 0))
-                  ) {
-                    emitUpdate(true);
-                    succeed();
-                    return;
-                  }
-                }
-              },
-              onEnd: () => {
-                if (!settled && (accumulated || receivedAttachments.length > 0)) {
-                  emitUpdate(true);
-                  succeed();
-                }
-              },
-              onError: (errMsg) => {
-                if (!settled && !accumulated && receivedAttachments.length === 0) {
-                  fail(new Error(`订阅会话流 (session/follow) 失败：${errMsg}`));
-                }
-              },
-            });
+              if (msg.includes('超时') || msg.includes('413') || msg.includes('524') || msg.includes('504')) {
+                break;
+              }
 
-            // Step 4: Submit prompt via HTTP POST unary carrier
-            const requestId = mintStreamId();
-            const clientTimeZone = getClientTimeZone();
-            sawPostPromptEvent = true;
+              const isBoundaryError =
+                msg.includes('boundary validation') ||
+                msg.includes('invalid_value') ||
+                msg.includes('invalid_union') ||
+                msg.includes('invalid_type') ||
+                msg.includes('unrecognized_keys') ||
+                msg.toLowerCase().includes('content') ||
+                msg.toLowerCase().includes('submittedattachments') ||
+                msg.toLowerCase().includes('unsupported');
 
-            const contentCandidates = buildMultimodalContentCandidates(
-              prompt,
-              effectiveAttachments,
-              uploadedEntries
-            );
-            let promptRes: unknown;
-            let lastPromptError: Error | null = null;
+              if (isBoundaryError && idx < contentCandidates.length - 1) {
+                continue;
+              }
 
-            for (let idx = 0; idx < contentCandidates.length; idx++) {
-              const candidate = contentCandidates[idx];
-              const reqBody: Record<string, unknown> = {
-                requestId: idx === 0 ? requestId : mintStreamId(),
-                sessionId,
-                mode: 'queue',
-                content: candidate.content,
-                clientTimeZone,
-                ...(candidate.submittedAttachments
-                  ? { submittedAttachments: candidate.submittedAttachments }
-                  : {}),
-              };
-
-              try {
+              if (msg.includes('unexpected "mode"')) {
+                const withoutMode = { ...reqBody };
+                delete withoutMode.mode;
                 promptRes = await callDshHttpUnary(
                   config,
                   promptEndpoint,
-                  { request: reqBody },
+                  { request: withoutMode },
                   signal,
                   hasMedia ? 45000 : 25000
                 );
                 lastPromptError = null;
                 break;
-              } catch (promptErr) {
-                if ((promptErr as Error).name === 'AbortError') throw promptErr;
-                const msg = promptErr instanceof Error ? promptErr.message : String(promptErr);
-                lastPromptError = new Error(msg);
+              }
 
-                // Do NOT waste time retrying inline payloads on network timeout or 413
-                if (msg.includes('超时') || msg.includes('413') || msg.includes('524') || msg.includes('504')) {
-                  break;
-                }
-
-                const isBoundaryError =
-                  msg.includes('boundary validation') ||
-                  msg.includes('invalid_value') ||
-                  msg.includes('invalid_union') ||
-                  msg.includes('invalid_type') ||
-                  msg.includes('unrecognized_keys') ||
-                  msg.toLowerCase().includes('content') ||
-                  msg.toLowerCase().includes('submittedattachments') ||
-                  msg.toLowerCase().includes('unsupported');
-
-                if (isBoundaryError && idx < contentCandidates.length - 1) {
-                  continue;
-                }
-
-                if (msg.includes('unexpected "mode"')) {
-                  const withoutMode = { ...reqBody };
-                  delete withoutMode.mode;
-                  promptRes = await callDshHttpUnary(
-                    config,
-                    promptEndpoint,
-                    { request: withoutMode },
-                    signal,
-                    hasMedia ? 45000 : 25000
-                  );
-                  lastPromptError = null;
-                  break;
-                }
-
-                if (
-                  contentCandidates.length === 1 &&
-                  msg.toLowerCase().includes('content') &&
-                  (msg.toLowerCase().includes('string') || msg.toLowerCase().includes('expected'))
-                ) {
-                  promptRes = await callDshHttpUnary(
-                    config,
-                    promptEndpoint,
-                    {
-                      request: {
-                        ...reqBody,
-                        content: buildTextWithFileAttachments(prompt, options?.attachments),
-                      },
+              if (
+                contentCandidates.length === 1 &&
+                msg.toLowerCase().includes('content') &&
+                (msg.toLowerCase().includes('string') || msg.toLowerCase().includes('expected'))
+              ) {
+                promptRes = await callDshHttpUnary(
+                  config,
+                  promptEndpoint,
+                  {
+                    request: {
+                      ...reqBody,
+                      content: buildTextWithFileAttachments(prompt, options?.attachments),
                     },
-                    signal,
-                    25000
-                  );
-                  lastPromptError = null;
-                  break;
-                }
-
+                  },
+                  signal,
+                  25000
+                );
+                lastPromptError = null;
                 break;
               }
-            }
 
-            if (lastPromptError) {
-              const uploadHint = lastUploadDiagnostic ? `（上传详情：${lastUploadDiagnostic}）` : '';
-              throw new Error(`提交消息 (${promptEndpoint}) 失败：${lastPromptError.message}${uploadHint}`);
+              break;
             }
-
-            // Fresh inference window after prompt is confirmed accepted by server
-            resetIdleTimer(hasMedia ? 120000 : 60000);
-
-            // If the unary prompt response itself already contains reply text or media, render it immediately
-            if (promptRes && typeof promptRes === 'object') {
-              const maybeText =
-                extractTextParts((promptRes as Record<string, unknown>).content) ||
-                (typeof (promptRes as Record<string, unknown>).reply === 'string'
-                  ? String((promptRes as Record<string, unknown>).reply)
-                  : '');
-              const maybeAtts = extractMediaAttachments(promptRes, config.serverUrl, sessionId);
-              if (maybeAtts.length > 0) appendReceivedAttachments(maybeAtts);
-              if ((maybeText || receivedAttachments.length > 0) && !accumulated) {
-                if (maybeText) accumulated = maybeText;
-                emitUpdate(true);
-                succeed();
-              }
-            }
-          } catch (err) {
-            fail(err instanceof Error ? err : new Error(String(err)));
           }
-        };
 
-        ws.onerror = () => {
-          if (settled) return;
-          if (!wsOpened) {
-            diagnosingError = true;
-            window.clearTimeout(connectTimer);
-            window.clearTimeout(idleTimer);
-            void diagnoseWsHandshakeFailure(config.serverUrl, wsUrl).then((detail) => {
-              fail(new Error(detail));
-            });
+          if (lastPromptError) {
+            const uploadHint = lastUploadDiagnostic ? `（上传详情：${lastUploadDiagnostic}）` : '';
+            throw new Error(`提交消息 (${promptEndpoint}) 失败：${lastPromptError.message}${uploadHint}`);
           }
-        };
 
-        ws.onclose = (ev) => {
-          if (!settled && !diagnosingError) {
-            if (accumulated || receivedAttachments.length > 0) {
+          promptSubmitted = true;
+
+          // If the unary prompt response itself already contains reply text or media, render it immediately
+          if (promptRes && typeof promptRes === 'object') {
+            const maybeText =
+              extractTextParts((promptRes as Record<string, unknown>).content) ||
+              (typeof (promptRes as Record<string, unknown>).reply === 'string'
+                ? String((promptRes as Record<string, unknown>).reply)
+                : '');
+            const maybeAtts = extractMediaAttachments(promptRes, config.serverUrl, sessionId);
+            if (maybeAtts.length > 0) appendReceivedAttachments(maybeAtts);
+            if ((maybeText || receivedAttachments.length > 0) && !accumulated) {
+              if (maybeText) accumulated = maybeText;
               emitUpdate(true);
               succeed();
-            } else {
-              fail(
-                new Error(
-                  `WebSocket 连接被关闭（code ${ev.code}${ev.reason ? `: ${ev.reason}` : ''}）。`
-                )
-              );
             }
           }
-        };
+        });
       } catch (err) {
         fail(err instanceof Error ? err : new Error(String(err)));
       }

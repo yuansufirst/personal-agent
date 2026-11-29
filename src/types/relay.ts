@@ -1,4 +1,4 @@
-export type TabKey = 'chat' | 'research' | 'health' | 'goals' | 'space';
+export type TabKey = 'chat' | 'research' | 'health' | 'goals' | 'space' | 'lab';
 
 export type ConnectionMode = 'sandbox' | 'dsh-bridge' | 'openai-compatible';
 
@@ -138,9 +138,12 @@ export interface GoalMilestone {
   done: boolean;
 }
 
+export type GoalCategory = 'health' | 'productivity' | 'interest' | 'finance' | 'others';
+
 export interface GoalItem {
   id: string;
   title: string;
+  category?: GoalCategory;
   notes?: string;
   status: 'active' | 'paused' | 'completed';
   milestones: GoalMilestone[];
@@ -190,6 +193,7 @@ export interface AgentAppSyncPayload {
   addGoals?: Array<{
     id?: string;
     title: string;
+    category?: GoalCategory;
     notes?: string;
     milestones?: Array<string | { id?: string; text: string; done?: boolean }>;
   }>;
@@ -197,6 +201,7 @@ export interface AgentAppSyncPayload {
     id?: string;
     matchTitle?: string;
     title?: string;
+    category?: GoalCategory;
     notes?: string;
     status?: 'active' | 'paused' | 'completed';
     addMilestones?: string[];

@@ -1,5 +1,9 @@
 import type { AgentAppSyncPayload, InteractiveCard, MapCardItem } from '../types/relay';
-import { extractAgentSyncPayloads } from './agentSyncProtocol';
+import {
+  extractAgentSyncPayloads,
+  inferGoalCategory,
+  normalizeGoalCategory,
+} from './agentSyncProtocol';
 import { parseScheduleTiming } from './scheduleCalendar';
 
 /**
@@ -20,7 +24,7 @@ export const RELAY_CARDS_PROTOCOL_PROMPT = `请将以下「Relay 移动端卡片
   "deleteReminderIds": ["要删除的提醒 id 或标题"],
   "completeReminderIds": [],
   "addGoals": [
-    { "title": "完成论文初稿", "notes": "Productivity", "milestones": ["整理消融实验表格", "撰写 Method 章节"] }
+    { "title": "完成论文初稿", "category": "productivity", "notes": "实验与撰写", "milestones": ["整理消融实验表格", "撰写 Method 章节"] }
   ],
   "updateGoals": [],
   "deleteGoalIds": [],
@@ -178,12 +182,14 @@ function normalizeCard(raw: unknown): InteractiveCard | null {
       })
       .filter((x): x is { id: string; text: string; done: boolean } => Boolean(x));
 
+    const notes = typeof d.notes === 'string' ? d.notes : undefined;
     return {
       type: 'goal',
       data: {
         id: String(d.id || `goal-${Date.now().toString(36)}`),
         title,
-        notes: typeof d.notes === 'string' ? d.notes : undefined,
+        category: normalizeGoalCategory(d.category) || inferGoalCategory({ title, notes }),
+        notes,
         status:
           d.status === 'paused' || d.status === 'completed' ? d.status : 'active',
         milestones,

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Check,
@@ -85,6 +86,8 @@ interface ChatViewProps {
   onSelectSession: (sessionId: string) => void;
   onDeleteSession: (sessionId: string) => void;
   onRefreshSessions: () => void;
+  onSyncCurrentSession?: () => void;
+  isSyncingCurrentSession?: boolean;
   onBindSessionId: (remoteSessionId: string) => void;
   onOpenSettings: () => void;
   onOpenDrawer?: () => void;
@@ -273,6 +276,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onSelectSession,
   onDeleteSession,
   onRefreshSessions,
+  onSyncCurrentSession,
+  isSyncingCurrentSession,
   onBindSessionId,
   onOpenDrawer,
   onToggleSaveBriefing,
@@ -679,9 +684,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   const handleOpenSessionPicker = () => {
     setSessionSheetOpen(true);
-    if (config.mode === 'dsh-bridge' && sessions.filter((s) => s.source === 'remote').length === 0) {
-      onRefreshSessions();
-    }
   };
 
   const handleManualBindSubmit = (e: React.FormEvent) => {
@@ -767,14 +769,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
           {config.mode === 'dsh-bridge' && (
             <button
               type="button"
-              onClick={onRefreshSessions}
-              disabled={isLoadingSessions}
-              aria-label="同步会话"
+              onClick={onSyncCurrentSession ?? onRefreshSessions}
+              disabled={isSyncingCurrentSession ?? isLoadingSessions}
+              aria-label="同步当前会话"
+              title="同步当前会话上下文"
               className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-black/[0.07] bg-white text-[#0284C7] shadow-xs transition-colors hover:bg-zinc-50 disabled:opacity-50 dark:border-white/10 dark:bg-zinc-900 dark:text-sky-400"
             >
               <ArrowsClockwise
                 weight="duotone"
-                className={`h-4 w-4 ${isLoadingSessions ? 'animate-spin' : ''}`}
+                className={`h-4 w-4 ${(isSyncingCurrentSession ?? isLoadingSessions) ? 'animate-spin' : ''}`}
               />
             </button>
           )}
@@ -992,7 +995,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       </div>
 
       {/* Muse Floating Bottom Composer Dock */}
-      <div className="relative px-3.5 pt-1 pb-2.5 sm:px-6 lg:pb-5">
+      <div className="relative px-3.5 pt-1.5 pb-4.5 sm:px-6 lg:pb-6">
         <div className="relative mx-auto max-w-[740px]">
           {/* Floating Jump-to-Bottom Button when user scrolled up */}
           <AnimatePresence>
@@ -1350,7 +1353,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
           {/* Floating Muse Capsule Composer: Normal Message Mode vs Voice Recording Bar */}
           {isVoiceMode ? (
-            <div className="chat-composer-glass flex min-h-[52px] items-center gap-2.5 rounded-full px-3 py-1.5">
+            <div className="chat-composer-glass flex min-h-[58px] items-center gap-2.5 rounded-full px-3.5 py-2">
               {/* Trash / Cancel Recording */}
               <button
                 type="button"
@@ -1405,7 +1408,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
           ) : (
             <form
               onSubmit={handleSubmit}
-              className="chat-composer-glass flex items-end gap-1.5 rounded-[28px] px-2 py-1.5 transition-shadow focus-within:border-black/[0.15] dark:focus-within:border-white/20"
+              className="chat-composer-glass flex items-end gap-1.5 rounded-[30px] px-2.5 py-2.5 transition-shadow focus-within:border-black/[0.15] dark:focus-within:border-white/20"
             >
               {/* Left '+' Expandable Drawer Button */}
               <button
@@ -1435,8 +1438,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 onKeyDown={handleKeyDown}
                 onPaste={handlePaste}
                 placeholder="Message"
-                className={`max-h-36 min-h-[40px] flex-1 resize-none bg-transparent px-1.5 py-2 text-[15px] leading-6 text-[var(--relay-text)] placeholder:text-zinc-400 focus:outline-none dark:placeholder:text-zinc-500 ${
-                  !input ? 'h-[40px] overflow-hidden whitespace-nowrap' : ''
+                className={`max-h-40 min-h-[46px] flex-1 resize-none bg-transparent px-1.5 py-2.5 text-[15px] leading-6 text-[var(--relay-text)] placeholder:text-zinc-400 focus:outline-none dark:placeholder:text-zinc-500 ${
+                  !input ? 'h-[46px] overflow-hidden whitespace-nowrap' : ''
                 }`}
               />
 
@@ -1474,219 +1477,224 @@ export const ChatView: React.FC<ChatViewProps> = ({
         </div>
       </div>
 
-      {/* Session Picker Sheet */}
-      <AnimatePresence>
-        {sessionSheetOpen && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.16 }}
-            className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 backdrop-blur-sm sm:items-center sm:p-4"
-            onClick={() => setSessionSheetOpen(false)}
-          >
-            <motion.div
-              initial={{ opacity: 0, y: 24, scale: 0.98 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: 18, scale: 0.98 }}
-              transition={{ type: 'spring', stiffness: 380, damping: 32 }}
-              className="mac-card flex max-h-[84vh] w-full max-w-md flex-col overflow-hidden rounded-t-3xl border border-stone-200/90 dark:border-zinc-800 sm:rounded-3xl"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="mx-auto mt-2.5 h-1 w-10 shrink-0 rounded-full bg-stone-300 dark:bg-zinc-700 sm:hidden" />
-
-              <div className="flex items-center justify-between border-b border-stone-200/70 px-5 py-3.5 dark:border-zinc-800">
-                <div className="text-sm font-semibold text-zinc-950 dark:text-zinc-50">
-                  切换会话
-                </div>
-                <div className="flex items-center gap-1">
-                  {config.mode === 'dsh-bridge' && (
-                    <button
-                      type="button"
-                      onClick={onRefreshSessions}
-                      disabled={isLoadingSessions}
-                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl px-2.5 py-1 text-xs font-medium text-[#1B6EF3] hover:bg-blue-50 disabled:opacity-60 dark:text-blue-400 dark:hover:bg-blue-950/40"
-                    >
-                      <ArrowsClockwise
-                        weight="duotone"
-                        className={`h-3.5 w-3.5 ${isLoadingSessions ? 'animate-spin' : ''}`}
-                      />
-                      <span>同步</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setSessionSheetOpen(false)}
-                    aria-label="关闭"
-                    className="flex h-9 w-9 items-center justify-center rounded-xl text-zinc-500 hover:bg-stone-100 dark:hover:bg-zinc-800"
+      {/* Session Picker Sheet & Lightbox — portaled to body so bottom nav never bleeds through */}
+      {typeof document !== 'undefined' &&
+        createPortal(
+          <>
+            <AnimatePresence>
+              {sessionSheetOpen && (
+                <motion.div
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: 0.16 }}
+                  className="fixed inset-0 z-[100] flex items-end justify-center bg-black/45 backdrop-blur-sm sm:items-center sm:p-4"
+                  onClick={() => setSessionSheetOpen(false)}
+                >
+                  <motion.div
+                    initial={{ opacity: 0, y: 24, scale: 0.98 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: 18, scale: 0.98 }}
+                    transition={{ type: 'spring', stiffness: 380, damping: 32 }}
+                    className="mac-card flex max-h-[84vh] w-full max-w-md flex-col overflow-hidden rounded-t-3xl border border-stone-200/90 pb-safe dark:border-zinc-800 sm:rounded-3xl"
+                    onClick={(e) => e.stopPropagation()}
                   >
-                    <X className="h-4 w-4" />
-                  </button>
-                </div>
-              </div>
+                    <div className="mx-auto mt-2.5 h-1 w-10 shrink-0 rounded-full bg-stone-300 dark:bg-zinc-700 sm:hidden" />
 
-              <div className="flex-1 overflow-y-auto px-4 py-3.5 space-y-3">
-                <div className="flex items-center gap-2">
-                  <div className="relative flex-1">
-                    <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
-                    <input
-                      type="text"
-                      value={sessionSearch}
-                      onChange={(e) => setSessionSearch(e.target.value)}
-                      placeholder="搜索…"
-                      className="min-h-[40px] w-full rounded-xl border border-stone-200 bg-[#F8F7F4] py-1.5 pr-3 pl-8.5 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-[#1B6EF3] focus:bg-white focus:outline-none dark:border-zinc-700 dark:bg-[#0E0F12] dark:text-zinc-100"
-                    />
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onNewSession();
-                      setSessionSheetOpen(false);
-                    }}
-                    className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-xl bg-zinc-950 px-3.5 text-xs font-medium text-white hover:bg-zinc-800 dark:bg-[#1B6EF3] dark:hover:bg-blue-600"
-                  >
-                    <Plus weight="bold" className="h-3.5 w-3.5" />
-                    <span>新会话</span>
-                  </button>
-                </div>
-
-                <div className="divide-y divide-stone-100 rounded-2xl border border-stone-200/80 dark:divide-zinc-800/80 dark:border-zinc-800">
-                  {filteredSheetSessions.length === 0 ? (
-                    <div className="px-4 py-8 text-center text-xs text-zinc-400">—</div>
-                  ) : (
-                    filteredSheetSessions.map((s) => {
-                      const isActive = s.id === safeSession.id;
-                      return (
-                        <div
-                          key={s.id}
-                          className={`flex items-center justify-between gap-2 px-3.5 py-3 transition-colors first:rounded-t-2xl last:rounded-b-2xl ${
-                            isActive
-                              ? 'bg-stone-100/90 dark:bg-zinc-800/70'
-                              : 'hover:bg-stone-50 dark:hover:bg-zinc-900/60'
-                          }`}
-                        >
+                    <div className="flex items-center justify-between border-b border-stone-200/70 px-5 py-3.5 dark:border-zinc-800">
+                      <div className="text-sm font-semibold text-zinc-950 dark:text-zinc-50">
+                        切换会话
+                      </div>
+                      <div className="flex items-center gap-1">
+                        {config.mode === 'dsh-bridge' && (
                           <button
                             type="button"
-                            onClick={() => {
-                              onSelectSession(s.id);
-                              setSessionSheetOpen(false);
-                            }}
-                            className="min-w-0 flex-1 text-left"
+                            onClick={onSyncCurrentSession ?? onRefreshSessions}
+                            disabled={isSyncingCurrentSession ?? isLoadingSessions}
+                            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl px-2.5 py-1 text-xs font-medium text-[#1B6EF3] hover:bg-blue-50 disabled:opacity-60 dark:text-blue-400 dark:hover:bg-blue-950/40"
                           >
-                            <div className="flex items-center gap-1.5">
-                              <span className="truncate text-xs font-medium text-zinc-900 dark:text-zinc-100">
-                                {s.title}
-                              </span>
-                              {isActive && (
-                                <Check className="h-3.5 w-3.5 shrink-0 text-[#1B6EF3] dark:text-blue-400" />
-                              )}
-                            </div>
-                            <div className="mt-0.5 flex items-center gap-1.5 font-mono-tabular text-[11px] text-zinc-400">
-                              <span>{s.source === 'remote' ? '云端' : '本地'}</span>
-                              <span aria-hidden="true">·</span>
-                              <span>{s.updatedAt}</span>
-                              {s.remoteSessionId && (
-                                <>
-                                  <span aria-hidden="true">·</span>
-                                  <span>{s.remoteSessionId.slice(0, 8)}</span>
-                                </>
-                              )}
-                            </div>
+                            <ArrowsClockwise
+                              weight="duotone"
+                              className={`h-3.5 w-3.5 ${(isSyncingCurrentSession ?? isLoadingSessions) ? 'animate-spin' : ''}`}
+                            />
+                            <span>同步当前</span>
                           </button>
-
-                          {sessions.length > 1 && (
-                            <button
-                              type="button"
-                              onClick={() => onDeleteSession(s.id)}
-                              aria-label="移除会话"
-                              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-400 hover:bg-stone-200/70 hover:text-rose-600 dark:hover:bg-zinc-800 dark:hover:text-rose-400"
-                            >
-                              <Trash weight="duotone" className="h-3.5 w-3.5" />
-                            </button>
-                          )}
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-
-                {config.mode === 'dsh-bridge' && (
-                  <form onSubmit={handleManualBindSubmit} className="pt-1">
-                    <label className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                      或直接粘贴已有 Session ID 接入
-                    </label>
-                    <div className="mt-1.5 flex items-center gap-2">
-                      <input
-                        type="text"
-                        value={manualSessionInput}
-                        onChange={(e) => setManualSessionInput(e.target.value)}
-                        placeholder="粘贴服务端 sessionId…"
-                        className="min-h-[40px] flex-1 rounded-xl border border-stone-200 bg-[#F8F7F4] px-3 py-1.5 font-mono-tabular text-xs text-zinc-900 focus:border-[#1B6EF3] focus:bg-white focus:outline-none dark:border-zinc-700 dark:bg-[#0E0F12] dark:text-zinc-100"
-                      />
-                      <button
-                        type="submit"
-                        disabled={!manualSessionInput.trim()}
-                        className="min-h-[40px] rounded-xl bg-zinc-950 px-3.5 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-40 dark:bg-[#1B6EF3] dark:hover:bg-blue-600 whitespace-nowrap"
-                      >
-                        接入
-                      </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setSessionSheetOpen(false)}
+                          aria-label="关闭"
+                          className="flex h-9 w-9 items-center justify-center rounded-xl text-zinc-500 hover:bg-stone-100 dark:hover:bg-zinc-800"
+                        >
+                          <X className="h-4 w-4" />
+                        </button>
+                      </div>
                     </div>
-                  </form>
-                )}
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
 
-      {/* Fullscreen Image Lightbox */}
-      <AnimatePresence>
-        {lightboxImage && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-xs"
-            onClick={() => setLightboxImage(null)}
-          >
-            <div
-              className="absolute top-4 right-4 flex items-center gap-2"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <button
-                type="button"
-                onClick={() => void handleSaveLightboxImage()}
-                disabled={savingLightbox}
-                className="inline-flex h-10 items-center gap-1.5 rounded-full bg-white/15 px-4 text-xs font-medium text-white backdrop-blur-md transition-colors hover:bg-white/25 disabled:opacity-50"
-              >
-                {savingLightbox ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Download className="h-4 w-4" />
-                )}
-                <span>保存图片</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setLightboxImage(null)}
-                aria-label="关闭大图"
-                className="flex h-10 w-10 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-            <motion.img
-              initial={{ scale: 0.94, opacity: 0 }}
-              animate={{ scale: 1, opacity: 1 }}
-              exit={{ scale: 0.94, opacity: 0 }}
-              src={lightboxImage.src}
-              alt={lightboxImage.name}
-              className="max-h-[86vh] max-w-[94vw] rounded-2xl object-contain"
-              onClick={(e) => e.stopPropagation()}
-            />
-          </motion.div>
+                    <div className="flex-1 overflow-y-auto px-4 py-3.5 space-y-3">
+                      <div className="flex items-center gap-2">
+                        <div className="relative flex-1">
+                          <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
+                          <input
+                            type="text"
+                            value={sessionSearch}
+                            onChange={(e) => setSessionSearch(e.target.value)}
+                            placeholder="搜索…"
+                            className="min-h-[40px] w-full rounded-xl border border-stone-200 bg-[#F8F7F4] py-1.5 pr-3 pl-8.5 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-[#1B6EF3] focus:bg-white focus:outline-none dark:border-zinc-700 dark:bg-[#0E0F12] dark:text-zinc-100"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onNewSession();
+                            setSessionSheetOpen(false);
+                          }}
+                          className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-xl bg-zinc-950 px-3.5 text-xs font-medium text-white hover:bg-zinc-800 dark:bg-[#1B6EF3] dark:hover:bg-blue-600"
+                        >
+                          <Plus weight="bold" className="h-3.5 w-3.5" />
+                          <span>新会话</span>
+                        </button>
+                      </div>
+
+                      <div className="divide-y divide-stone-100 rounded-2xl border border-stone-200/80 dark:divide-zinc-800/80 dark:border-zinc-800">
+                        {filteredSheetSessions.length === 0 ? (
+                          <div className="px-4 py-8 text-center text-xs text-zinc-400">—</div>
+                        ) : (
+                          filteredSheetSessions.map((s) => {
+                            const isActive = s.id === safeSession.id;
+                            return (
+                              <div
+                                key={s.id}
+                                className={`flex items-center justify-between gap-2 px-3.5 py-3 transition-colors first:rounded-t-2xl last:rounded-b-2xl ${
+                                  isActive
+                                    ? 'bg-stone-100/90 dark:bg-zinc-800/70'
+                                    : 'hover:bg-stone-50 dark:hover:bg-zinc-900/60'
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onSelectSession(s.id);
+                                    setSessionSheetOpen(false);
+                                  }}
+                                  className="min-w-0 flex-1 text-left"
+                                >
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="truncate text-xs font-medium text-zinc-900 dark:text-zinc-100">
+                                      {s.title}
+                                    </span>
+                                    {isActive && (
+                                      <Check className="h-3.5 w-3.5 shrink-0 text-[#1B6EF3] dark:text-blue-400" />
+                                    )}
+                                  </div>
+                                  <div className="mt-0.5 flex items-center gap-1.5 font-mono-tabular text-[11px] text-zinc-400">
+                                    <span>{s.source === 'remote' ? '云端' : '本地'}</span>
+                                    <span aria-hidden="true">·</span>
+                                    <span>{s.updatedAt}</span>
+                                    {s.remoteSessionId && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span>{s.remoteSessionId.slice(0, 8)}</span>
+                                      </>
+                                    )}
+                                  </div>
+                                </button>
+
+                                {sessions.length > 1 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onDeleteSession(s.id)}
+                                    aria-label="移除会话"
+                                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-400 hover:bg-stone-200/70 hover:text-rose-600 dark:hover:bg-zinc-800 dark:hover:text-rose-400"
+                                  >
+                                    <Trash weight="duotone" className="h-3.5 w-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+
+                      {config.mode === 'dsh-bridge' && (
+                        <form onSubmit={handleManualBindSubmit} className="pt-1">
+                          <label className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                            或直接粘贴已有 Session ID 接入
+                          </label>
+                          <div className="mt-1.5 flex items-center gap-2">
+                            <input
+                              type="text"
+                              value={manualSessionInput}
+                              onChange={(e) => setManualSessionInput(e.target.value)}
+                              placeholder="粘贴服务端 sessionId…"
+                              className="min-h-[40px] flex-1 rounded-xl border border-stone-200 bg-[#F8F7F4] px-3 py-1.5 font-mono-tabular text-xs text-zinc-900 focus:border-[#1B6EF3] focus:bg-white focus:outline-none dark:border-zinc-700 dark:bg-[#0E0F12] dark:text-zinc-100"
+                            />
+                            <button
+                              type="submit"
+                              disabled={!manualSessionInput.trim()}
+                              className="min-h-[40px] rounded-xl bg-zinc-950 px-3.5 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-40 dark:bg-[#1B6EF3] dark:hover:bg-blue-600 whitespace-nowrap"
+                            >
+                              接入
+                            </button>
+                          </div>
+                        </form>
+                      )}
+                    </div>
+                  </motion.div>
+                </motion.div>
+              )}
+            </AnimatePresence>
+
+            <AnimatePresence>
+              {lightboxImage && (
+                <motion.div
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  className="fixed inset-0 z-[100] flex items-center justify-center bg-black/85 p-4 backdrop-blur-xs"
+                  onClick={() => setLightboxImage(null)}
+                >
+                  <div
+                    className="absolute top-4 right-4 flex items-center gap-2"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveLightboxImage()}
+                      disabled={savingLightbox}
+                      className="inline-flex h-10 items-center gap-1.5 rounded-full bg-white/15 px-4 text-xs font-medium text-white backdrop-blur-md transition-colors hover:bg-white/25 disabled:opacity-50"
+                    >
+                      {savingLightbox ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <Download className="h-4 w-4" />
+                      )}
+                      <span>保存图片</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setLightboxImage(null)}
+                      aria-label="关闭大图"
+                      className="flex h-10 w-10 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25"
+                    >
+                      <X className="h-5 w-5" />
+                    </button>
+                  </div>
+                  <motion.img
+                    initial={{ scale: 0.94, opacity: 0 }}
+                    animate={{ scale: 1, opacity: 1 }}
+                    exit={{ scale: 0.94, opacity: 0 }}
+                    src={lightboxImage.src}
+                    alt={lightboxImage.name}
+                    className="max-h-[86vh] max-w-[94vw] rounded-2xl object-contain"
+                    onClick={(e) => e.stopPropagation()}
+                  />
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </>,
+          document.body
         )}
-      </AnimatePresence>
     </div>
   );
 };

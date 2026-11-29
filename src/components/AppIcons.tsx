@@ -23,6 +23,7 @@ import { Compass } from '@phosphor-icons/react/dist/csr/Compass';
 import { DeviceMobile } from '@phosphor-icons/react/dist/csr/DeviceMobile';
 import { Drop } from '@phosphor-icons/react/dist/csr/Drop';
 import { FileText } from '@phosphor-icons/react/dist/csr/FileText';
+import { Flask } from '@phosphor-icons/react/dist/csr/Flask';
 import { FolderOpen } from '@phosphor-icons/react/dist/csr/FolderOpen';
 import { Footprints } from '@phosphor-icons/react/dist/csr/Footprints';
 import { GearSix } from '@phosphor-icons/react/dist/csr/GearSix';
@@ -98,6 +99,13 @@ export const NavHealthIcon: React.FC<AppIconProps> = ({ className = 'h-5 w-5', a
 
 export const NavLibraryIcon: React.FC<AppIconProps> = ({ className = 'h-5 w-5', active }) => (
   <Shapes
+    weight={active ? 'fill' : 'regular'}
+    className={`${className} ${monoTone(active)}`}
+  />
+);
+
+export const NavLabIcon: React.FC<AppIconProps> = ({ className = 'h-5 w-5', active }) => (
+  <Flask
     weight={active ? 'fill' : 'regular'}
     className={`${className} ${monoTone(active)}`}
   />
@@ -238,6 +246,7 @@ export {
   Clock,
   DeviceMobile,
   FileText,
+  Flask,
   FolderOpen,
   Heart,
   Heartbeat,

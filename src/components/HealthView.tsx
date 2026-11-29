@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Activity,
@@ -1066,16 +1067,19 @@ export const HealthView: React.FC<HealthViewProps> = ({
         </AnimatePresence>
       </div>
 
-      {/* TILE PICKER SHEET */}
-      <AnimatePresence>
-        {showTilePicker && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            onClick={() => setShowTilePicker(false)}
-            className="fixed inset-0 z-50 flex items-end justify-center bg-black/55 p-3 backdrop-blur-xs sm:items-center"
-          >
+      {/* TILE PICKER & GOAL CONFIGURATION SHEETS — portaled to body */}
+      {typeof document !== 'undefined' &&
+        createPortal(
+          <>
+            <AnimatePresence>
+              {showTilePicker && (
+                <motion.div
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  onClick={() => setShowTilePicker(false)}
+                  className="fixed inset-0 z-[100] flex items-end justify-center bg-black/55 p-3 pb-safe backdrop-blur-xs sm:items-center"
+                >
             <motion.div
               initial={{ y: 24, opacity: 0 }}
               animate={{ y: 0, opacity: 1 }}
@@ -1135,16 +1139,15 @@ export const HealthView: React.FC<HealthViewProps> = ({
         )}
       </AnimatePresence>
 
-      {/* GOAL CONFIGURATION DRAWER */}
-      <AnimatePresence>
-        {showGoalSheet && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            onClick={() => setShowGoalSheet(false)}
-            className="fixed inset-0 z-50 flex items-end justify-center bg-black/55 p-3 backdrop-blur-xs sm:items-center"
-          >
+            <AnimatePresence>
+              {showGoalSheet && (
+                <motion.div
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  onClick={() => setShowGoalSheet(false)}
+                  className="fixed inset-0 z-[100] flex items-end justify-center bg-black/55 p-3 pb-safe backdrop-blur-xs sm:items-center"
+                >
             <motion.div
               initial={{ y: 24, opacity: 0 }}
               animate={{ y: 0, opacity: 1 }}
@@ -1254,7 +1257,10 @@ export const HealthView: React.FC<HealthViewProps> = ({
             </motion.div>
           </motion.div>
         )}
-      </AnimatePresence>
+            </AnimatePresence>
+          </>,
+          document.body
+        )}
     </div>
   );
 };

@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import { Check, ExternalLink, X } from 'lucide-react';
 import type { AgentProfile, BriefingItem, ReminderItem } from '../types/relay';
@@ -299,107 +300,111 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
         </div>
       )}
 
-      {/* Clean Report Reader Modal */}
-      <AnimatePresence>
-        {readingBrief && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            onClick={() => setReadingBrief(null)}
-            className="fixed inset-0 z-50 flex items-end justify-center bg-black/35 p-3 backdrop-blur-xs sm:items-center"
-          >
-            <motion.div
-              initial={{ y: 24, opacity: 0 }}
-              animate={{ y: 0, opacity: 1 }}
-              exit={{ y: 20, opacity: 0 }}
-              onClick={(e) => e.stopPropagation()}
-              className="mac-card flex max-h-[82vh] w-full max-w-lg flex-col overflow-hidden rounded-[28px] text-[var(--relay-text)]"
-            >
-              <div className="flex items-center justify-between border-b border-black/[0.06] px-5 py-3.5 dark:border-white/10">
-                <span className="font-mono-tabular text-xs text-[var(--relay-text-muted)]">
-                  {readingBrief.source} · {readingBrief.publishedAt}
-                </span>
-                <div className="flex items-center gap-1">
-                  {onToggleSaveBriefing && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onToggleSaveBriefing(readingBrief);
-                        setReadingBrief((prev) => (prev ? { ...prev, saved: !prev.saved } : null));
-                      }}
-                      aria-label="收藏"
-                      className="flex h-8 w-8 items-center justify-center rounded-full hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                    >
-                      <FeedBookmarkIcon className="h-4 w-4" active={readingBrief.saved} />
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setReadingBrief(null)}
-                    aria-label="关闭"
-                    className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--relay-text-muted)] hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                  >
-                    <X className="h-4 w-4" />
-                  </button>
-                </div>
-              </div>
+      {/* Clean Report Reader Modal (Portal to document.body) */}
+      {typeof document !== 'undefined' &&
+        createPortal(
+          <AnimatePresence>
+            {readingBrief && (
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                onClick={() => setReadingBrief(null)}
+                className="fixed inset-0 z-[100] flex items-end justify-center bg-black/40 p-3 pb-safe backdrop-blur-xs sm:items-center"
+              >
+                <motion.div
+                  initial={{ y: 24, opacity: 0 }}
+                  animate={{ y: 0, opacity: 1 }}
+                  exit={{ y: 20, opacity: 0 }}
+                  onClick={(e) => e.stopPropagation()}
+                  className="mac-card flex max-h-[82vh] w-full max-w-lg flex-col overflow-hidden rounded-[28px] text-[var(--relay-text)]"
+                >
+                  <div className="flex items-center justify-between border-b border-black/[0.06] px-5 py-3.5 dark:border-white/10">
+                    <span className="font-mono-tabular text-xs text-[var(--relay-text-muted)]">
+                      {readingBrief.source} · {readingBrief.publishedAt}
+                    </span>
+                    <div className="flex items-center gap-1">
+                      {onToggleSaveBriefing && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onToggleSaveBriefing(readingBrief);
+                            setReadingBrief((prev) => (prev ? { ...prev, saved: !prev.saved } : null));
+                          }}
+                          aria-label="收藏"
+                          className="flex h-8 w-8 items-center justify-center rounded-full hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                        >
+                          <FeedBookmarkIcon className="h-4 w-4" active={readingBrief.saved} />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setReadingBrief(null)}
+                        aria-label="关闭"
+                        className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--relay-text-muted)] hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+                  </div>
 
-              <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3.5">
-                <div className="flex items-center gap-3">
-                  <Feed3DIcon
-                    kind={readingBrief.kind === 'paper' ? 'paper' : 'news'}
-                    size={44}
-                  />
-                  <h2 className="text-[17px] font-semibold leading-snug text-[var(--relay-text)]">
-                    {readingBrief.title}
-                  </h2>
-                </div>
-                <p className="text-[13.5px] leading-relaxed text-[var(--relay-text-muted)]">
-                  {readingBrief.summary}
-                </p>
-                {readingBrief.takeaways.length > 0 && (
-                  <ul className="list-disc space-y-1.5 pl-4 text-[13px] leading-relaxed text-[var(--relay-text-muted)]">
-                    {readingBrief.takeaways.map((point, idx) => (
-                      <li key={idx}>{point}</li>
-                    ))}
-                  </ul>
-                )}
-              </div>
+                  <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3.5">
+                    <div className="flex items-center gap-3">
+                      <Feed3DIcon
+                        kind={readingBrief.kind === 'paper' ? 'paper' : 'news'}
+                        size={44}
+                      />
+                      <h2 className="text-[17px] font-semibold leading-snug text-[var(--relay-text)]">
+                        {readingBrief.title}
+                      </h2>
+                    </div>
+                    <p className="text-[13.5px] leading-relaxed text-[var(--relay-text-muted)]">
+                      {readingBrief.summary}
+                    </p>
+                    {readingBrief.takeaways.length > 0 && (
+                      <ul className="list-disc space-y-1.5 pl-4 text-[13px] leading-relaxed text-[var(--relay-text-muted)]">
+                        {readingBrief.takeaways.map((point, idx) => (
+                          <li key={idx}>{point}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
 
-              <div className="flex items-center justify-between gap-2 border-t border-black/[0.06] px-5 py-3 dark:border-white/10">
-                {readingBrief.url ? (
-                  <a
-                    href={readingBrief.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex h-9 items-center gap-1.5 rounded-full border border-black/[0.08] px-3.5 text-xs font-medium text-zinc-900 hover:bg-zinc-50 dark:border-white/10 dark:text-zinc-100 dark:hover:bg-zinc-800"
-                  >
-                    <ExternalLink className="h-3.5 w-3.5" />
-                    <span>原文</span>
-                  </a>
-                ) : (
-                  <span />
-                )}
+                  <div className="flex items-center justify-between gap-2 border-t border-black/[0.06] px-5 py-3 dark:border-white/10">
+                    {readingBrief.url ? (
+                      <a
+                        href={readingBrief.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex h-9 items-center gap-1.5 rounded-full border border-black/[0.08] px-3.5 text-xs font-medium text-zinc-900 hover:bg-zinc-50 dark:border-white/10 dark:text-zinc-100 dark:hover:bg-zinc-800"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                        <span>原文</span>
+                      </a>
+                    ) : (
+                      <span />
+                    )}
 
-                {onAskAboutBriefing && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const target = readingBrief;
-                      setReadingBrief(null);
-                      onAskAboutBriefing(target);
-                    }}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-full bg-zinc-950 px-4 text-xs font-medium text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-950"
-                  >
-                    <span>追问</span>
-                  </button>
-                )}
-              </div>
-            </motion.div>
-          </motion.div>
+                    {onAskAboutBriefing && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = readingBrief;
+                          setReadingBrief(null);
+                          onAskAboutBriefing(target);
+                        }}
+                        className="inline-flex h-9 items-center gap-1.5 rounded-full bg-zinc-950 px-4 text-xs font-medium text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-950"
+                      >
+                        <span>追问</span>
+                      </button>
+                    )}
+                  </div>
+                </motion.div>
+              </motion.div>
+            )}
+          </AnimatePresence>,
+          document.body
         )}
-      </AnimatePresence>
     </div>
   );
 };

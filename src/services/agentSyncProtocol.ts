@@ -1,6 +1,7 @@
 import type {
   AgentAppSyncPayload,
   BriefingItem,
+  GoalCategory,
   GoalItem,
   HealthConfig,
   HealthDailyLog,
@@ -8,6 +9,73 @@ import type {
   ReminderItem,
 } from '../types/relay';
 import { parseScheduleTiming, pruneExpiredSchedules } from './scheduleCalendar';
+
+const VALID_GOAL_CATEGORIES = new Set<GoalCategory>([
+  'health',
+  'productivity',
+  'interest',
+  'finance',
+  'others',
+]);
+
+export function normalizeGoalCategory(raw?: unknown): GoalCategory | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw.trim().toLowerCase();
+  if (VALID_GOAL_CATEGORIES.has(cleaned as GoalCategory)) {
+    return cleaned as GoalCategory;
+  }
+  if (/^(健康|运动|睡眠|健身|体能|饮食|作息)$/.test(cleaned)) return 'health';
+  if (/^(效率|工作|学习|科研|论文|项目|开发|生产力)$/.test(cleaned)) return 'productivity';
+  if (/^(兴趣|阅读|爱好|电影|音乐|旅行|创作|游戏)$/.test(cleaned)) return 'interest';
+  if (/^(财务|理财|投资|储蓄|预算|消费|经济)$/.test(cleaned)) return 'finance';
+  if (/^(其他|综合|日常)$/.test(cleaned)) return 'others';
+  return undefined;
+}
+
+/**
+ * Classifies a goal into one of the 5 standard categories.
+ * Prefers the explicit `category` assigned by the cloud Agent, then checks notes/title keywords.
+ */
+export function inferGoalCategory(
+  goal: Pick<GoalItem, 'category' | 'title' | 'notes'>
+): GoalCategory {
+  const explicit = normalizeGoalCategory(goal.category);
+  if (explicit) return explicit;
+
+  const fromNotes = normalizeGoalCategory(goal.notes);
+  if (fromNotes) return fromNotes;
+
+  const haystack = `${goal.title || ''} ${goal.notes || ''}`.toLowerCase();
+  if (
+    /(health|sleep|run|gym|workout|walk|water|diet|weight|健康|睡眠|入睡|跑步|运动|健身|锻炼|饮水|步数|减脂|作息|体检)/i.test(
+      haystack
+    )
+  ) {
+    return 'health';
+  }
+  if (
+    /(finance|invest|budget|saving|money|stock|fund|财务|理财|定投|储蓄|预算|记账|存款|基金|股票|收入)/i.test(
+      haystack
+    )
+  ) {
+    return 'finance';
+  }
+  if (
+    /(interest|hobby|book|read|music|movie|travel|photo|draw|piano|guitar|兴趣|阅读|读书|看书|电影|音乐|摄影|旅行|画画|吉他|钢琴|游戏|爱好)/i.test(
+      haystack
+    )
+  ) {
+    return 'interest';
+  }
+  if (
+    /(productivity|paper|research|experiment|code|project|work|study|thesis|career|deadline|效率|论文|科研|实验|工作|项目|代码|学习|复习|备考|报告|复盘|写作|开发)/i.test(
+      haystack
+    )
+  ) {
+    return 'productivity';
+  }
+  return 'others';
+}
 
 function nowHHMM(): string {
   return new Date().toLocaleTimeString('zh-CN', {
@@ -131,11 +199,12 @@ export function buildAppStateContextHeader(input: AppStateSnapshotInput): string
     const goalSummaries = goals.slice(0, 8).map((g) => {
       const done = g.milestones.filter((m) => m.done).length;
       const total = g.milestones.length;
+      const cat = inferGoalCategory(g);
       const msStr =
         total > 0
           ? ` {${g.milestones.map((m) => `${m.done ? '[x]' : '[ ]'}${m.text}`).join('; ')}}`
           : '';
-      return `${g.title} (${done}/${total}, id:${g.id})${msStr}`;
+      return `[${cat}] ${g.title} (${done}/${total}, id:${g.id})${msStr}`;
     });
     lines.push(`当前目标(${goals.length}): ${goalSummaries.join(' | ')}`);
   } else {
@@ -159,7 +228,7 @@ export function buildAppStateContextHeader(input: AppStateSnapshotInput): string
   );
 
   lines.push(
-    '写入与删改指令: 如需自动向 App 新增/修改/删除提醒或日程、目标、论文简报，请在回复末尾附带 ```relay-sync JSON 块（支持 addReminders / updateReminders / deleteReminderIds / completeReminderIds / addGoals / updateGoals / deleteGoalIds / completeMilestoneMatches / addBriefings / deleteBriefingIds / updateHealth）。日程请尽量附带标准 ISO startTime/endTime，日历时间一过前端会自动移除，新增提醒会自动安排手机通知栏提醒。'
+    '写入与删改指令: 如需自动向 App 新增/修改/删除提醒或日程、目标、论文简报，请在回复末尾附带 ```relay-sync JSON 块（支持 addReminders / updateReminders / deleteReminderIds / completeReminderIds / addGoals / updateGoals / deleteGoalIds / completeMilestoneMatches / addBriefings / deleteBriefingIds / updateHealth）。新增或修改目标时请自动归类并设置 category（取值 health | productivity | interest | finance | others）。日程请尽量附带标准 ISO startTime/endTime，日历时间一过前端会自动移除，新增提醒会自动安排手机通知栏提醒。'
   );
 
   return `${lines.join('\n')}\n---\n`;
@@ -295,21 +364,24 @@ export function applyAgentUpdatesToAppState(
   const upsertGoal = (item: GoalItem) => {
     const key = normTitle(item.title);
     if (!key) return;
+    const resolvedCategory = inferGoalCategory(item);
     const existsIdx = nextGoals.findIndex(
       (g) => g.id === item.id || normTitle(g.title) === key
     );
     if (existsIdx === -1) {
-      nextGoals = [{ ...item, origin: 'agent' }, ...nextGoals];
+      nextGoals = [{ ...item, category: resolvedCategory, origin: 'agent' }, ...nextGoals];
       summary.addedGoals += 1;
-    } else if (item.milestones.length > 0) {
+    } else {
       const existing = nextGoals[existsIdx];
       const existingSet = new Set(existing.milestones.map((m) => normTitle(m.text)));
       const extraMs = item.milestones.filter((m) => !existingSet.has(normTitle(m.text)));
-      if (extraMs.length > 0) {
+      const nextCat = normalizeGoalCategory(item.category) ?? existing.category ?? resolvedCategory;
+      if (extraMs.length > 0 || nextCat !== existing.category) {
         nextGoals = nextGoals.map((g, idx) =>
           idx === existsIdx
             ? {
                 ...g,
+                category: nextCat,
                 updatedAt: nowHHMM(),
                 milestones: [...g.milestones, ...extraMs],
               }
@@ -549,6 +621,9 @@ export function applyAgentUpdatesToAppState(
         upsertGoal({
           id: g.id || `goal-ag-${Date.now().toString(36)}-${idx}`,
           title: g.title.trim(),
+          category:
+            normalizeGoalCategory(g.category) ||
+            inferGoalCategory({ title: g.title.trim(), notes: g.notes?.trim() }),
           notes: g.notes?.trim() || undefined,
           status: 'active',
           updatedAt: nowHHMM(),
@@ -578,11 +653,13 @@ export function applyAgentUpdatesToAppState(
                 done: false,
               }))
           : [];
+        const patchedCat = normalizeGoalCategory(patch.category);
         nextGoals = nextGoals.map((g, i) =>
           i === idx
             ? {
                 ...g,
                 title: patch.title?.trim() || g.title,
+                category: patchedCat ?? g.category,
                 notes: patch.notes !== undefined ? patch.notes : g.notes,
                 status:
                   patch.status === 'active' ||

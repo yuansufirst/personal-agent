@@ -2,12 +2,13 @@ import React from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   DeviceMobile,
+  Flask,
   FolderOpen,
   Heart,
   Laptop,
 } from './AppIcons';
 
-export type LibraryPopoverDestination = 'devices' | 'health' | 'files' | 'phone';
+export type LibraryPopoverDestination = 'research' | 'devices' | 'health' | 'files' | 'phone';
 
 interface LibraryFloatingPopoverProps {
   open: boolean;
@@ -22,6 +23,7 @@ const POPOVER_ITEMS: {
   label: string;
   Icon: React.ComponentType<{ className?: string; weight?: 'regular' | 'fill' | 'bold' }>;
 }[] = [
+  { key: 'research', label: '科研', Icon: Flask },
   { key: 'devices', label: '设备', Icon: Laptop },
   { key: 'health', label: '健康', Icon: Heart },
   { key: 'files', label: '文件', Icon: FolderOpen },
@@ -29,9 +31,8 @@ const POPOVER_ITEMS: {
 ];
 
 /**
- * Compact Muse-style floating Library popover matching the user's sketch
- * (left column, 2nd frame): floats directly above the bottom navigation bar
- * with crisp monochrome icons without obscuring the active screen.
+ * Compact Muse-style floating Library popover: floats directly above the bottom
+ * navigation bar with crisp monochrome icons without obscuring the active screen.
  */
 export const LibraryFloatingPopover: React.FC<LibraryFloatingPopoverProps> = ({
   open,
@@ -61,11 +62,11 @@ export const LibraryFloatingPopover: React.FC<LibraryFloatingPopoverProps> = ({
             className={
               variant === 'mobile-bottom'
                 ? 'fixed inset-x-0 bottom-[74px] z-50 mx-auto w-[calc(100%-28px)] max-w-[440px] pb-safe lg:hidden'
-                : 'fixed bottom-20 left-[290px] z-50 hidden w-[320px] lg:block'
+                : 'fixed bottom-20 left-[290px] z-50 hidden w-[360px] lg:block'
             }
           >
-            <div className="rounded-[24px] border border-black/[0.08] bg-white/98 p-3.5 shadow-[0_14px_38px_-10px_rgba(15,23,42,0.16),0_2px_6px_rgba(15,23,42,0.05)] backdrop-blur-md dark:border-white/12 dark:bg-[#171B22]/98">
-              <div className="grid grid-cols-4 gap-2">
+            <div className="rounded-[24px] border border-black/[0.08] bg-white/98 p-3 shadow-[0_14px_38px_-10px_rgba(15,23,42,0.16),0_2px_6px_rgba(15,23,42,0.05)] backdrop-blur-md dark:border-white/12 dark:bg-[#171B22]/98">
+              <div className="grid grid-cols-5 gap-1.5">
                 {POPOVER_ITEMS.map(({ key, label, Icon }) => {
                   const isSelected = activeDestination === key;
                   return (
@@ -85,7 +86,7 @@ export const LibraryFloatingPopover: React.FC<LibraryFloatingPopoverProps> = ({
                     >
                       <Icon
                         weight={isSelected ? 'fill' : 'regular'}
-                        className="h-[22px] w-[22px]"
+                        className="h-[21px] w-[21px]"
                       />
                       <span className="text-[11px] font-medium leading-none">
                         {label}

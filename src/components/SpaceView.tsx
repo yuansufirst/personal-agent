@@ -1,4 +1,5 @@
 import React, { useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Check,
   Edit3,
@@ -460,88 +461,94 @@ export const SpaceView: React.FC<SpaceViewProps> = ({
         </div>
       )}
 
-      {/* Briefing Reader Modal */}
-      {selectedBriefing && (
-        <div
-          className="fixed inset-0 z-50 flex items-end justify-center bg-black/35 backdrop-blur-xs sm:items-center sm:p-4 dark:bg-black/60"
-          onClick={() => onSelectBriefing(null)}
-        >
+      {/* Briefing Reader Modal (Portal to document.body) */}
+      {typeof document !== 'undefined' &&
+        selectedBriefing &&
+        createPortal(
           <div
-            className="mac-card flex max-h-[85vh] w-full max-w-xl flex-col overflow-hidden rounded-t-[26px] text-[var(--relay-text)] sm:rounded-[26px]"
-            onClick={(e) => e.stopPropagation()}
+            className="fixed inset-0 z-[100] flex items-end justify-center bg-black/40 pb-safe backdrop-blur-xs sm:items-center sm:p-4 dark:bg-black/60"
+            onClick={() => onSelectBriefing(null)}
           >
-            <div className="flex items-center justify-between border-b border-[var(--relay-tile-border)] px-5 py-4">
-              <span className="text-xs font-medium text-[var(--relay-text-muted)]">
-                {selectedBriefing.source} · {selectedBriefing.publishedAt}
-              </span>
-              <button
-                type="button"
-                onClick={() => onSelectBriefing(null)}
-                aria-label="关闭"
-                className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--relay-text-muted)] hover:bg-black/[0.05] dark:hover:bg-white/10"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="flex-1 overflow-y-auto px-5 py-5 space-y-4">
-              <h2 className="text-lg font-semibold leading-snug text-[var(--relay-text)]">
-                {selectedBriefing.title}
-              </h2>
-              <p className="text-sm leading-relaxed text-[var(--relay-text-muted)]">
-                {selectedBriefing.summary}
-              </p>
-              {selectedBriefing.takeaways.length > 0 && (
-                <ul className="list-disc space-y-1.5 pl-5 text-sm text-[var(--relay-text-muted)]">
-                  {selectedBriefing.takeaways.map((t, i) => (
-                    <li key={i}>{t}</li>
-                  ))}
-                </ul>
-              )}
-              {selectedBriefing.url && (
-                <a
-                  href={selectedBriefing.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--accent-sky)] hover:underline"
+            <div
+              className="mac-card flex max-h-[85vh] w-full max-w-xl flex-col overflow-hidden rounded-t-[26px] text-[var(--relay-text)] sm:rounded-[26px]"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between border-b border-[var(--relay-tile-border)] px-5 py-4">
+                <span className="text-xs font-medium text-[var(--relay-text-muted)]">
+                  {selectedBriefing.source} · {selectedBriefing.publishedAt}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onSelectBriefing(null)}
+                  aria-label="关闭"
+                  className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--relay-text-muted)] hover:bg-black/[0.05] dark:hover:bg-white/10"
                 >
-                  <span>查看原文</span>
-                  <ExternalLink className="h-3.5 w-3.5" />
-                </a>
-              )}
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="flex-1 overflow-y-auto px-5 py-5 space-y-4">
+                <h2 className="text-lg font-semibold leading-snug text-[var(--relay-text)]">
+                  {selectedBriefing.title}
+                </h2>
+                <p className="text-sm leading-relaxed text-[var(--relay-text-muted)]">
+                  {selectedBriefing.summary}
+                </p>
+                {selectedBriefing.takeaways.length > 0 && (
+                  <ul className="list-disc space-y-1.5 pl-5 text-sm text-[var(--relay-text-muted)]">
+                    {selectedBriefing.takeaways.map((t, i) => (
+                      <li key={i}>{t}</li>
+                    ))}
+                  </ul>
+                )}
+                {selectedBriefing.url && (
+                  <a
+                    href={selectedBriefing.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--accent-sky)] hover:underline"
+                  >
+                    <span>查看原文</span>
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
+                )}
+              </div>
             </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
 
-      {/* File Preview Modal */}
-      {previewFile && (
-        <div
-          className="fixed inset-0 z-50 flex items-end justify-center bg-black/35 backdrop-blur-xs sm:items-center sm:p-4 dark:bg-black/60"
-          onClick={() => onSelectPreviewFile(null)}
-        >
+      {/* File Preview Modal (Portal to document.body) */}
+      {typeof document !== 'undefined' &&
+        previewFile &&
+        createPortal(
           <div
-            className="mac-card flex max-h-[80vh] w-full max-w-xl flex-col overflow-hidden rounded-t-[26px] text-[var(--relay-text)] sm:rounded-[26px]"
-            onClick={(e) => e.stopPropagation()}
+            className="fixed inset-0 z-[100] flex items-end justify-center bg-black/40 pb-safe backdrop-blur-xs sm:items-center sm:p-4 dark:bg-black/60"
+            onClick={() => onSelectPreviewFile(null)}
           >
-            <div className="flex items-center justify-between border-b border-[var(--relay-tile-border)] px-5 py-4">
-              <span className="truncate text-sm font-semibold text-[var(--relay-text)]">
-                {previewFile.name}
-              </span>
-              <button
-                type="button"
-                onClick={() => onSelectPreviewFile(null)}
-                aria-label="关闭预览"
-                className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--relay-text-muted)] hover:bg-black/[0.05] dark:hover:bg-white/10"
-              >
-                <X className="h-4 w-4" />
-              </button>
+            <div
+              className="mac-card flex max-h-[80vh] w-full max-w-xl flex-col overflow-hidden rounded-t-[26px] text-[var(--relay-text)] sm:rounded-[26px]"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between border-b border-[var(--relay-tile-border)] px-5 py-4">
+                <span className="truncate text-sm font-semibold text-[var(--relay-text)]">
+                  {previewFile.name}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onSelectPreviewFile(null)}
+                  aria-label="关闭预览"
+                  className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--relay-text-muted)] hover:bg-black/[0.05] dark:hover:bg-white/10"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <pre className="flex-1 overflow-auto p-5 font-mono-tabular text-xs leading-relaxed text-[var(--relay-text-muted)] whitespace-pre-wrap">
+                {previewFile.previewText || '暂无文本预览'}
+              </pre>
             </div>
-            <pre className="flex-1 overflow-auto p-5 font-mono-tabular text-xs leading-relaxed text-[var(--relay-text-muted)] whitespace-pre-wrap">
-              {previewFile.previewText || '暂无文本预览'}
-            </pre>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
     </div>
   );
 };

@@ -484,5 +484,8 @@ export async function streamAgentReply(
   }
 
   // DeepSeek Harness (dsh) HTTP unary + WebSocket /api/remote.mux
-  return streamDshMuxReply(prompt, config, onChunk, signal, options);
+  return streamDshMuxReply(prompt, config, onChunk, signal, {
+    ...options,
+    existingHistory: options?.existingHistory ?? history,
+  });
 }
