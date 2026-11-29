@@ -1858,11 +1858,16 @@ export function mergeHistoryLists(
       const local = findLocal(msg);
       return local ? mergeChatMessage(local, msg) : { ...msg };
     });
+    // 服务端快照是唯一真相：本地消息只要在快照里有对应（turnId 或指纹）就已被消费；
+    // 剩下的只保留「还没落盘」的极少数：正在流式的助手气泡，以及最后一条刚发出的用户消息。
+    // 其余一律丢弃，避免回到前台补同步时把旧历史重新追加一遍。
+    const lastLocalIndex = existing.length - 1;
     existing.forEach((m, i) => {
       if (localUsed.has(i)) return;
-      // 流式占位由快照接管；其它本地独有消息（刚发出、云端还没落盘）保留在末尾
       if (m.role === 'assistant' && m.streaming) return;
-      result.push({ ...m });
+      if (m.role === 'user' && i === lastLocalIndex) {
+        result.push({ ...m });
+      }
     });
     return result;
   }
