@@ -1317,7 +1317,7 @@ export async function listDshSessions(config: ConnectionConfig): Promise<RemoteS
   return Array.from(found.values());
 }
 
-function stripAutoInjectedHeaders(text: string): string {
+export function stripAutoInjectedHeaders(text: string): string {
   let out = text;
   // 手机端注入的实时情境块：[手机实时情境] ... [/手机实时情境]，成对出现，直接整段去掉
   const ctxBlockRe = /^\[(?:手机|设备)?实时(?:情境|上下文)\][\s\S]*?\[\/(?:手机|设备)?实时(?:情境|上下文)\]\s*/i;

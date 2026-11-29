@@ -49,6 +49,7 @@ import {
   loadDshSessionHistory,
   mergeHistoryLists,
   resetDshSession,
+  stripAutoInjectedHeaders,
 } from './services/dshMuxClient';
 import { ChatView } from './components/ChatView';
 import { GoalsView } from './components/GoalsView';
@@ -251,7 +252,17 @@ export default function App() {
   );
 
   const [sessions, setSessions] = useState<SessionRecord[]>(() => {
-    const saved = loadFromStorage<SessionRecord[]>(STORAGE_KEYS.sessions, []);
+    const savedRaw = loadFromStorage<SessionRecord[]>(STORAGE_KEYS.sessions, []);
+    // 旧版本会把注入的 [手机实时情境] 块存进本地缓存，这里一次性洗干净，
+    // 否则装的再新的包，历史气泡仍然带着前缀。
+    const saved = savedRaw.map((s) => ({
+      ...s,
+      messages: s.messages.map((m) =>
+        m.role === 'user' && m.content
+          ? { ...m, content: stripAutoInjectedHeaders(m.content) }
+          : m
+      ),
+    }));
     if (saved.length > 0) return saved;
     const initialCfg = loadFromStorage(STORAGE_KEYS.config, DEFAULT_CONNECTION_CONFIG);
     return [createEmptySession(initialCfg.sessionId)];
