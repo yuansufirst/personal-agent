@@ -980,6 +980,19 @@ export default function App() {
       setSessions((prev) =>
         prev.map((s) => {
           if (s.id !== activeSession.id) return s;
+          const remoteMaxTurn = hist.reduce(
+            (max, m) => (typeof m.turnId === 'number' && m.turnId > max ? m.turnId : max),
+            -1
+          );
+          const localMaxTurn = s.messages.reduce(
+            (max, m) => (typeof m.turnId === 'number' && m.turnId > max ? m.turnId : max),
+            -1
+          );
+          // 快照比本地还旧（例如补同步请求返回前又完成了一轮）：直接跳过，
+          // 否则会把已经显示的新回合覆盖成旧列表。
+          if (remoteMaxTurn >= 0 && localMaxTurn >= 0 && remoteMaxTurn < localMaxTurn) {
+            return s;
+          }
           // 按 turn id 归并：同一轮只保留一条气泡，快照文本覆盖本地流式文本；
           // 本地独有、云端还没记录的消息保留在末尾，不会被整表替换掉。
           const merged = mergeHistoryLists(

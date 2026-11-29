@@ -1883,6 +1883,10 @@ export function mergeHistoryLists(
     fingerprintIndex.set(key, bucket);
   });
 
+  let maxExistingTurn = merged.reduce(
+    (max, m) => (typeof m.turnId === 'number' && m.turnId > max ? m.turnId : max),
+    -1
+  );
   const consumed = new Set<number>();
   for (const msg of incoming) {
     if (msg.role === 'assistant' && typeof msg.turnId === 'number' && turnIndex.has(msg.turnId)) {
@@ -1920,11 +1924,15 @@ export function mergeHistoryLists(
         consumed.add(placeholderIdx);
         if (typeof msg.turnId === 'number') {
           turnIndex.set(msg.turnId, placeholderIdx);
+          maxExistingTurn = Math.max(maxExistingTurn, msg.turnId);
         }
         continue;
       }
     }
     if (msg.role === 'assistant' && typeof msg.turnId === 'number') {
+      // 旧回合的重放：append 模式下直接丢弃，绝不再贴到会话末尾
+      if (msg.turnId <= maxExistingTurn) continue;
+      maxExistingTurn = msg.turnId;
       turnIndex.set(msg.turnId, merged.length);
     }
     fingerprintIndex.set(key, [...bucket, merged.length]);
@@ -2688,7 +2696,11 @@ export function streamDshMuxReply(
     let lastDeltaAt = 0;
     let currentTurnId: number | undefined;
     // Reconnect recovery: turn-aware baseline, one-shot probe, bounded polling fallback.
-    let baselineMaxTurn = -1;
+    // 先用本地已有消息的最大 turn 兜底，避免预订阅快照迟到/缺失时把旧回合当成「本轮」。
+    let baselineMaxTurn = (options?.existingHistory || []).reduce(
+      (max, m) => (typeof m.turnId === 'number' && m.turnId > max ? m.turnId : max),
+      -1
+    );
     let reconnectLiveFrames = 0;
     let reconnectSnapshotSeen = false;
     let fallbackTimer = 0;
@@ -2877,7 +2889,9 @@ export function streamDshMuxReply(
 
       for (const info of events) {
         if (info.isSnapshot) {
-          const snapMsgs = extractHistoryMessagesFromSnapshot(
+          // 快照里真正的历史/本轮文本在 records 里（walker 解析不到 follow snapshot）；
+          // 这里用 turn 归并后的消息，后续再由 baselineMaxTurn 过滤掉旧回合。
+          const snapMsgs = extractMessagesFromFollowRecords(
             item,
             config.serverUrl,
             resolvedSessionId
