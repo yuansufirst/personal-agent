@@ -1,7 +1,11 @@
 package com.relay.agent;
 
 import android.Manifest;
+import android.app.AlarmManager;
+import android.content.Context;
 import android.content.Intent;
+import android.net.Uri;
+import android.provider.Settings;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.os.Build;
@@ -27,6 +31,7 @@ public class MainActivity extends BridgeActivity {
 
         startKeepAliveService();
         requestNotificationPermissionIfNeeded();
+        requestExactAlarmPermissionIfNeeded();
 
         applySafeEdgeToEdgeInsets();
     }
@@ -42,6 +47,23 @@ public class MainActivity extends BridgeActivity {
             }
         } catch (Exception ignored) {
             // 前台服务起不来也不该影响主界面
+        }
+    }
+
+    /** Android 12+ 精确闹钟需要单独授权，没授权锁屏时提醒会被拖延。 */
+    private void requestExactAlarmPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < 31) return;
+        try {
+            AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+            if (am == null || am.canScheduleExactAlarms()) return;
+            android.content.SharedPreferences sp = getSharedPreferences("relay_prefs", MODE_PRIVATE);
+            if (sp.getBoolean("exact_alarm_prompted", false)) return;
+            sp.edit().putBoolean("exact_alarm_prompted", true).apply();
+            Intent intent = new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM);
+            intent.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
+        } catch (Exception ignored) {
+            // 部分 ROM 没有这个设置页，忽略
         }
     }
 

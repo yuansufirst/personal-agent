@@ -363,6 +363,8 @@ export default function App() {
     new Set(loadFromStorage<string[]>('relay_ingested_card_ids_v1', []))
   );
   const scheduledNotifKeysRef = useRef<Map<string, string>>(new Map());
+  // 前台恢复时强制重排一次系统闹钟（拿到精确闹钟权限后需要重新登记才生效）
+  const [alarmRescheduleTick, setAlarmRescheduleTick] = useState(0);
   const sendMessageRef = useRef<(text: string, attachments?: ChatAttachment[]) => Promise<void>>(
     async () => {}
   );
@@ -372,7 +374,7 @@ export default function App() {
   }, [briefings]);
   useEffect(() => {
     remindersRef.current = reminders;
-  }, [reminders]);
+  }, [reminders, alarmRescheduleTick]);
   useEffect(() => {
     goalsRef.current = goals;
   }, [goals]);
@@ -620,6 +622,21 @@ export default function App() {
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [syncSystemCalendarSchedules]);
+
+  // 回到前台时重排一次提醒闹钟（例如刚授予了精确闹钟权限，或系统清理了闹钟）
+  useEffect(() => {
+    const bump = () => {
+      if (document.visibilityState === 'visible') {
+        setAlarmRescheduleTick((v) => v + 1);
+      }
+    };
+    document.addEventListener('visibilitychange', bump);
+    window.addEventListener('focus', bump);
+    return () => {
+      document.removeEventListener('visibilitychange', bump);
+      window.removeEventListener('focus', bump);
+    };
+  }, []);
 
   // Automatically schedule / update / cancel Android status-bar notifications for active timed reminders & schedules
   useEffect(() => {
