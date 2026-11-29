@@ -1,5 +1,8 @@
 package com.relay.agent;
 
+import android.Manifest;
+import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
@@ -22,7 +25,35 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(DeviceBridgePlugin.class);
         super.onCreate(savedInstanceState);
 
+        startKeepAliveService();
+        requestNotificationPermissionIfNeeded();
+
         applySafeEdgeToEdgeInsets();
+    }
+
+    /** 拉起前台服务，切后台时进程不被回收、连接能保持。 */
+    private void startKeepAliveService() {
+        try {
+            Intent intent = new Intent(this, RelayKeepAliveService.class);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(intent);
+            } else {
+                startService(intent);
+            }
+        } catch (Exception ignored) {
+            // 前台服务起不来也不该影响主界面
+        }
+    }
+
+    /** Android 13+ 前台服务的通知需要运行时权限，没给也只会隐藏通知。 */
+    private void requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < 33) return;
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return;
+        try {
+            requestPermissions(new String[] { Manifest.permission.POST_NOTIFICATIONS }, 4242);
+        } catch (Exception ignored) {
+            // ignore
+        }
     }
 
     @SuppressWarnings("deprecation")
