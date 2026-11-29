@@ -26,7 +26,7 @@ public final class RelayWatchWorker {
     public static final String KEY_URL = "watch_url";
     public static final String KEY_SESSION = "watch_session";
     public static final String KEY_ENABLED = "watch_enabled";
-    public static final String KEY_CURSOR = "watch_cursor";
+    public static final String KEY_TURNS = "watch_turns";
 
     private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
     private static final OkHttpClient CLIENT = new OkHttpClient.Builder()
@@ -34,7 +34,6 @@ public final class RelayWatchWorker {
         .readTimeout(15, TimeUnit.SECONDS)
         .build();
 
-    private static volatile boolean wasRunning = false;
     private static volatile boolean primed = false;
     private static volatile String lastSession = "";
 
@@ -52,13 +51,11 @@ public final class RelayWatchWorker {
             .putBoolean(KEY_ENABLED, true)
             .apply();
         primed = false;
-        wasRunning = false;
     }
 
     public static void clear(Context context) {
         prefs(context).edit().putBoolean(KEY_ENABLED, false).apply();
         primed = false;
-        wasRunning = false;
     }
 
     /** 一次轮询；网络异常静默跳过。 */
@@ -72,73 +69,68 @@ public final class RelayWatchWorker {
             if (!sessionId.equals(lastSession)) {
                 lastSession = sessionId;
                 primed = false;
-                wasRunning = false;
             }
 
-            long[] state = fetchState(url, sessionId);
-            if (state == null) return;
-            boolean running = state[0] == 1L;
-            long cursor = state[1];
+            long turns = fetchTurns(url, sessionId);
+            if (turns < 0) return;
 
-            if (!primed) {
+            long lastTurns = sp.getLong(KEY_TURNS, -1L);
+            if (!primed || lastTurns < 0) {
                 primed = true;
-                wasRunning = running;
-                sp.edit().putLong(KEY_CURSOR, cursor).apply();
+                sp.edit().putLong(KEY_TURNS, turns).apply();
                 return;
             }
 
-            if (wasRunning && !running) {
-                long lastCursor = sp.getLong(KEY_CURSOR, 0L);
-                if (cursor > lastCursor) {
-                    String text = fetchLastAssistantText(url, sessionId);
-                    if (text != null && !text.trim().isEmpty()) {
-                        String body = text.length() > 180 ? text.substring(0, 180) + "…" : text;
-                        int notifId = 9000 + Math.abs(sessionId.hashCode()) % 1000;
-                        RelayReminderReceiver.showNotification(
-                            context,
-                            notifId,
-                            "Relay 助理回复完成",
-                            body,
-                            RelayReminderReceiver.CHANNEL_UPDATES
-                        );
-                    }
-                    sp.edit().putLong(KEY_CURSOR, cursor).apply();
-                }
+            if (turns > lastTurns) {
+                String text = fetchLastAssistantText(url, sessionId);
+                String body = (text != null && !text.trim().isEmpty())
+                    ? (text.length() > 180 ? text.substring(0, 180) + "…" : text)
+                    : "有一轮新回复，点开看看";
+                int notifId = 9000 + Math.abs(sessionId.hashCode()) % 1000;
+                RelayReminderReceiver.showNotification(
+                    context,
+                    notifId,
+                    "Relay 助理回复完成",
+                    body,
+                    RelayReminderReceiver.CHANNEL_UPDATES
+                );
+                sp.edit().putLong(KEY_TURNS, turns).apply();
             }
-            wasRunning = running;
         } catch (Throwable ignored) {
             // 后台轮询失败不打扰用户
         }
     }
 
-    /** @return [running?1:0, cursor] or null */
-    private static long[] fetchState(String baseUrl, String sessionId) {
+    /** @return 已完成回合数；失败返回 -1 */
+    private static long fetchTurns(String baseUrl, String sessionId) {
         try {
-            String endpoint = baseUrl.replaceAll("/+$", "") + "/api/session/state";
+            String endpoint = baseUrl.replaceAll("/+$", "") + "/api/session/projections";
             JSONObject args = new JSONObject()
                 .put("request", new JSONObject().put("sessionId", sessionId));
             JSONObject body = new JSONObject()
                 .put("type", "client-request")
                 .put("rpcId", "relay-watch-" + System.currentTimeMillis())
-                .put("method", "session/state")
+                .put("method", "session/projections")
                 .put("payload", new JSONObject().put("args", args));
             Request request = new Request.Builder()
                 .url(endpoint)
                 .post(RequestBody.create(body.toString(), JSON))
                 .build();
             try (Response response = CLIENT.newCall(request).execute()) {
-                if (!response.isSuccessful() || response.body() == null) return null;
+                if (!response.isSuccessful() || response.body() == null) return -1L;
                 JSONObject root = new JSONObject(response.body().string());
                 JSONObject result = root.optJSONObject("result");
-                if (result == null || !result.optBoolean("ok", false)) return null;
+                if (result == null || !result.optBoolean("ok", false)) return -1L;
                 JSONObject value = result.optJSONObject("value");
-                if (value == null) return null;
-                long running = value.optBoolean("running", false) ? 1L : 0L;
-                long cursor = value.optLong("cursor", 0L);
-                return new long[] { running, cursor };
+                if (value == null) return -1L;
+                JSONObject values = value.optJSONObject("values");
+                if (values == null) return -1L;
+                JSONObject stats = values.optJSONObject("sessionStats");
+                if (stats == null) return -1L;
+                return stats.optLong("turns", -1L);
             }
         } catch (Throwable ignored) {
-            return null;
+            return -1L;
         }
     }
 
