@@ -4,7 +4,9 @@ import type {
   ChatMessage,
   ConnectionConfig,
   RemoteSessionSummary,
+  ReplyReceiptTarget,
 } from '../types/relay';
+import { ReplyCompletionTracker, type DeliveryAck } from './deliveryReceipts';
 import { extractRelayCards, type AgentReplyChunk } from './agentClient';
 import {
   createDshWebSocket,
@@ -326,9 +328,9 @@ async function callDshHttpUnary(
             : '';
         throw new Error(`${msg}${details}`);
       }
-      if ('result' in obj) return obj.result;
-      if ('value' in obj) return obj.value;
-      if ('data' in obj) return obj.data;
+      if ('result' in obj) return unwrapEnvelope(obj.result);
+      if ('value' in obj) return unwrapEnvelope(obj.value);
+      if ('data' in obj) return unwrapEnvelope(obj.data);
       return obj;
     };
 
@@ -1352,6 +1354,25 @@ export function stripAutoInjectedHeaders(text: string): string {
   return out.trim();
 }
 
+/** Scheduler inbox prompts are internal instructions, even when their role is `user`. */
+function isScheduledReminderPrompt(text: string, source?: unknown): boolean {
+  // Harness supplies this source on inbox messages; older cached bubbles only retain text.
+  if (source && typeof source === 'object' && (source as { kind?: unknown }).kind === 'schedule') {
+    return true;
+  }
+  return /^\[SCHEDULE REMINDER(?: BATCH)?\](?:\s|$)/i.test(stripAutoInjectedHeaders(text));
+}
+
+/** Apply the same display rules to remote history and older locally cached bubbles. */
+export function sanitizeChatMessages(messages: ChatMessage[]): ChatMessage[] {
+  return messages.flatMap((message) => {
+    if (message.role !== 'user') return [message];
+    if (isScheduledReminderPrompt(message.content)) return [];
+    const content = stripAutoInjectedHeaders(message.content);
+    return [content === message.content ? message : { ...message, content }];
+  });
+}
+
 function normalizeMessageFingerprint(text: string): string {
   return text.replace(/\s+/g, ' ').trim().slice(0, 140);
 }
@@ -1402,7 +1423,7 @@ interface FollowRecordEvent {
     turn?: number;
     step?: number;
     target?: string;
-    inserted?: Array<{ content?: Array<{ type?: string; text?: string }> }>;
+    inserted?: Array<{ source?: unknown; content?: Array<{ type?: string; text?: string }> }>;
     message?: {
       role?: string;
       content?: Array<{ type?: string; text?: string }>;
@@ -1410,7 +1431,7 @@ interface FollowRecordEvent {
   };
 }
 
-/** 用户消息在 agent/inbox/spliced 事件里（target = next-turn）。 */
+/** `next-turn` inbox entries include both user messages and internal scheduler prompts. */
 function userTextFromEvent(ev: FollowRecordEvent | null | undefined): string {
   if (!ev?.data) return '';
   const target = ev.data.target;
@@ -1421,11 +1442,15 @@ function userTextFromEvent(ev: FollowRecordEvent | null | undefined): string {
   for (const item of inserted) {
     const blocks = item?.content;
     if (!Array.isArray(blocks)) continue;
+    const itemTexts: string[] = [];
     for (const block of blocks) {
       if (block && block.type === 'text' && typeof block.text === 'string') {
-        texts.push(block.text);
+        itemTexts.push(block.text);
       }
     }
+    const itemText = itemTexts.join('\n');
+    // Filter each entry separately: a splice can also contain a real user message.
+    if (!isScheduledReminderPrompt(itemText, item.source)) texts.push(itemText);
   }
   return stripAutoInjectedHeaders(texts.join('\n')).trim();
 }
@@ -1471,6 +1496,10 @@ export function extractMessagesFromFollowRecords(
 ): ChatMessage[] {
   const records = readFollowRecords(raw);
   if (records.length === 0) return [];
+  const completedReplies = new Map(
+    new ReplyCompletionTracker(serverUrl || '', sessionId || '').observe(raw)
+      .map((target) => [target.messageSeq, target])
+  );
   const out: ChatMessage[] = [];
   let current: { turn?: number; text: string; ts?: number; seq?: number } | null = null;
   let pendingTurn: number | undefined;
@@ -1488,6 +1517,8 @@ export function extractMessagesFromFollowRecords(
         timestamp: formatShortTime(current.ts),
         turnId: current.turn,
         seq: current.seq,
+        ...(current.seq !== undefined && completedReplies.has(current.seq)
+          ? { replyReceipt: completedReplies.get(current.seq) } : {}),
       });
     }
     current = null;
@@ -1666,7 +1697,7 @@ export function textFromAssistantStreamBaseline(
   };
 }
 
-function extractHistoryMessagesFromSnapshot(
+export function extractHistoryMessagesFromSnapshot(
   raw: unknown,
   serverUrl?: string,
   sessionId?: string
@@ -1680,8 +1711,10 @@ function extractHistoryMessagesFromSnapshot(
     ts?: unknown,
     idx?: number,
     attachments?: ChatAttachment[],
-    stableId?: string
+    stableId?: string,
+    source?: unknown
   ) => {
+    if (role === 'user' && isScheduledReminderPrompt(rawText, source)) return;
     const cleanedInput = role === 'user' ? stripAutoInjectedHeaders(rawText) : rawText;
     const trimmed = cleanedInput.trim();
     const hasAtts = Boolean(attachments && attachments.length > 0);
@@ -1737,7 +1770,10 @@ function extractHistoryMessagesFromSnapshot(
                 ? userPart
                 : extractTextParts((userPart as Record<string, unknown>).content ?? userPart);
             if (uText) {
-              pushMsg('user', uText, obj.createdAt ?? obj.timestamp, i * 2);
+              const userSource = typeof userPart === 'object'
+                ? (userPart as Record<string, unknown>).source
+                : undefined;
+              pushMsg('user', uText, obj.createdAt ?? obj.timestamp, i * 2, undefined, undefined, userSource ?? obj.source);
             }
           }
           if (asstPart) {
@@ -1782,7 +1818,8 @@ function extractHistoryMessagesFromSnapshot(
             inner.createdAt ?? inner.timestamp ?? obj.timestamp,
             i,
             atts,
-            stableId
+            stableId,
+            inner.source ?? obj.source
           );
           return;
         }
@@ -1833,7 +1870,8 @@ function mergeChatMessage(existing: ChatMessage, incoming: ChatMessage): ChatMes
     ...existing,
     ...incoming,
     id: existing.id || incoming.id,
-    content: incomingContent.length >= existingContent.length ? incomingContent : existingContent,
+    content: incoming.replyReceipt || incomingContent.length >= existingContent.length
+      ? incomingContent : existingContent,
     attachments: incoming.attachments?.length ? incoming.attachments : existing.attachments,
     cards: incoming.cards?.length ? incoming.cards : existing.cards,
     thinking: incoming.thinking || existing.thinking,
@@ -1841,6 +1879,7 @@ function mergeChatMessage(existing: ChatMessage, incoming: ChatMessage): ChatMes
     streaming: incoming.streaming ?? existing.streaming,
     turnId: incoming.turnId ?? existing.turnId,
     seq: incoming.seq ?? existing.seq,
+    replyReceipt: incoming.replyReceipt ?? existing.replyReceipt,
   };
 }
 
@@ -1853,6 +1892,8 @@ export function mergeHistoryLists(
   incoming: ChatMessage[],
   preferIncomingOrder = false
 ): ChatMessage[] {
+  existing = sanitizeChatMessages(existing);
+  incoming = sanitizeChatMessages(incoming);
   if (incoming.length === 0) return existing;
 
   if (existing.length === 0) {
@@ -1978,6 +2019,29 @@ export function mergeHistoryLists(
     merged.push({ ...msg });
   }
   return merged;
+}
+
+/** Custom Relay endpoint; the server must record the receipt without running the Agent. */
+export async function sendDshDeliveryAck(config: ConnectionConfig, ack: DeliveryAck): Promise<void> {
+  const result = await callDshHttpUnary(config, 'session/ack', { request: ack }, undefined, 8000);
+  if (!result || typeof result !== 'object' ||
+      (result as { accepted?: unknown }).accepted !== true ||
+      (result as { receiptId?: unknown }).receiptId !== ack.receiptId) {
+    throw new Error('云端未确认消息接收回执');
+  }
+}
+
+/** Stop the cloud Agent's active turn; cancelling `session/follow` only unsubscribes. */
+export async function cancelDshSession(config: ConnectionConfig, sessionId: string): Promise<void> {
+  const cleanId = sessionId.trim();
+  if (!cleanId) throw new Error('缺少云端会话 ID，无法停止 Agent');
+  // This command must not share the reply subscription's AbortSignal.
+  const result = await callDshHttpUnary(
+    config, 'session/cancel', { request: { sessionId: cleanId } }, undefined, 10000
+  );
+  if (!result || typeof result !== 'object' || (result as { accepted?: unknown }).accepted !== true) {
+    throw new Error('云端未确认停止请求');
+  }
 }
 
 /** 轻量探活/恢复用：读一次被动状态（单个 HTTP 请求，不常驻）。 */
@@ -2127,6 +2191,7 @@ export interface DshLiveFollowUpdate {
   /** 本轮当前已累计的文本（含快照恢复的基线） */
   liveText?: string;
   done?: boolean;
+  replyReceipt?: ReplyReceiptTarget;
 }
 
 /**
@@ -2153,6 +2218,8 @@ export function followDshSessionLive(
     let accumulated = '';
     let connectTimer = 0;
     let endGraceTimer = 0;
+    const receiptTracker = new ReplyCompletionTracker(config.serverUrl, cleanId);
+    let completedReply: ReplyReceiptTarget | undefined;
 
     const watchdog = window.setTimeout(() => {
       onUpdate({ done: true });
@@ -2214,6 +2281,8 @@ export function followDshSessionLive(
         {
           onItem: (item) => {
             if (settled) return;
+            const receipts = receiptTracker.observe(item);
+            if (receipts.length > 0) completedReply = receipts[receipts.length - 1];
             for (const info of extractFollowEvents(item, config.serverUrl, cleanId)) {
               if (info.isSnapshot) {
                 // 快照里的 assistantStream 是正在跑这一轮的已累计文本，用它接上
@@ -2223,6 +2292,14 @@ export function followDshSessionLive(
                   if (baseline.text) accumulated = baseline.text;
                   onUpdate({ turnId: currentTurn, liveText: accumulated || undefined, done: false });
                   continue;
+                }
+                const completed = extractMessagesFromFollowRecords(item, config.serverUrl, cleanId)
+                  .filter((message) => message.role === 'assistant').at(-1);
+                if (completed?.replyReceipt && lastTurnMarkerFromRecords(item) === 'end') {
+                  onUpdate({ turnId: completed.turnId, liveText: completed.content, done: true,
+                    replyReceipt: completed.replyReceipt });
+                  finish();
+                  return;
                 }
                 // 没有进行中的 attempt：可能回合刚好结束，也可能刚排队还没 turn/start。
                 // 给一个短窗口等 turn/start；窗口内没动静就收尾，交给快照同步取最终内容。
@@ -2237,6 +2314,7 @@ export function followDshSessionLive(
               }
               if (typeof info.turnStart === 'number') {
                 currentTurn = info.turnStart;
+                if (completedReply?.turnId !== currentTurn) completedReply = undefined;
                 window.clearTimeout(endGraceTimer);
               }
               if (info.delta) {
@@ -2245,7 +2323,7 @@ export function followDshSessionLive(
                 onUpdate({ turnId: currentTurn, liveText: accumulated, done: false });
                 continue;
               }
-              if (info.fullText && info.fullText.length >= accumulated.length) {
+              if (info.fullText) {
                 accumulated = info.fullText;
                 onUpdate({ turnId: currentTurn, liveText: accumulated, done: false });
               }
@@ -2254,7 +2332,10 @@ export function followDshSessionLive(
                 return;
               }
               if (info.done || info.idleSignal) {
-                onUpdate({ turnId: currentTurn, liveText: accumulated || undefined, done: true });
+                const receipt = completedReply?.turnId === (currentTurn ?? completedReply?.turnId)
+                  ? completedReply : undefined;
+                onUpdate({ turnId: currentTurn ?? receipt?.turnId, liveText: accumulated || undefined,
+                  done: true, replyReceipt: receipt });
                 finish();
                 return;
               }
@@ -2283,6 +2364,8 @@ export interface StreamDshOptions {
   sessionIdOverride?: string;
   existingHistory?: ChatMessage[];
   onSessionResolved?: (sessionId: string) => void;
+  /** Explicit Stop action; ordinary subscription aborts must not cancel cloud work. */
+  onStopReady?: (stop: () => Promise<void>) => void;
 }
 
 function buildTextWithFileAttachments(prompt: string, attachments?: ChatAttachment[]): string {
@@ -2860,6 +2943,11 @@ export function streamDshMuxReply(
   signal?: AbortSignal,
   options?: StreamDshOptions
 ): Promise<void> {
+  if (signal?.aborted) {
+    const error = new Error('已取消请求');
+    error.name = 'AbortError';
+    return Promise.reject(error);
+  }
   const wsUrl = buildDshWsUrl(config.serverUrl, config.wsEndpoint);
   if (!wsUrl) {
     return Promise.reject(new Error('请先在连接配置中填写 DeepSeek Harness 地址。'));
@@ -2874,6 +2962,11 @@ export function streamDshMuxReply(
     let diagnosingError = false;
     let promptSubmitted = false;
     let resolvedSessionId = '';
+    let promptSubmission: Promise<void> | null = null;
+    let stopRequested = false;
+    let stopInFlight: Promise<void> | null = null;
+    let receiptTracker: ReplyCompletionTracker | null = null;
+    let completedReply: ReplyReceiptTarget | undefined;
     let accumulated = '';
     let accumulatedThinking = '';
     const toolStepsMap = new Map<string, AgentToolStep>();
@@ -2931,12 +3024,14 @@ export function streamDshMuxReply(
     };
 
     const emitUpdate = (done: boolean) => {
+      if (settled) return;
       const { cleanText, cards, syncPayloads } = extractRelayCards(accumulated);
       const steps = Array.from(toolStepsMap.values()).map((s) =>
         done && s.status === 'running' ? { ...s, status: 'done' as const } : s
       );
       onChunk({
         turnId: currentTurnId,
+        ...(done && completedReply ? { replyReceipt: completedReply, turnId: completedReply.turnId } : {}),
         text: done
           ? cleanText ||
             accumulated ||
@@ -3012,6 +3107,27 @@ export function streamDshMuxReply(
       resolve();
     };
 
+    options?.onStopReady?.(() => {
+      if (stopInFlight) return stopInFlight;
+      stopRequested = true;
+      stopInFlight = (async () => {
+        // If Stop races prompt admission, wait for it before cancelling. Otherwise a
+        // late session/prompt could start a new turn after session/cancel returned.
+        const pending = promptSubmission;
+        if (pending) {
+          try { await pending; } catch { /* Still cancel: a lost reply can hide acceptance. */ }
+          await cancelDshSession(config, resolvedSessionId);
+        }
+        const abortErr = new Error('已手动停止生成');
+        abortErr.name = 'AbortError';
+        fail(abortErr);
+      })().finally(() => {
+        stopRequested = false;
+        stopInFlight = null;
+      });
+      return stopInFlight;
+    });
+
     if (signal) {
       signal.addEventListener(
         'abort',
@@ -3056,12 +3172,14 @@ export function streamDshMuxReply(
 
       // Replace authoritatively (NEVER +=) so reconnecting never duplicates text.
       // 注意：不要在这里推进 baselineMaxTurn，否则同一轮后续再拉快照会被误判成「旧消息」。
-      if (latest.content && (!accumulated || latest.content.length >= accumulated.length)) {
+      if (latest.content && (latest.replyReceipt || !accumulated || latest.content.length >= accumulated.length)) {
         accumulated = latest.content;
       }
       if (latest.attachments?.length) {
         appendReceivedAttachments(latest.attachments);
       }
+      currentTurnId = latest.turnId ?? currentTurnId;
+      completedReply = latest.replyReceipt;
 
       if (toolStepsMap.has('relay-reconnect')) {
         toolStepsMap.set('relay-reconnect', {
@@ -3082,6 +3200,9 @@ export function streamDshMuxReply(
 
     const handleLiveFollowItem = (item: unknown, isReconnectedSocket: boolean) => {
       if (settled) return;
+      const receipts = receiptTracker?.observe(item) || [];
+      const receipt = receipts.at(-1);
+      if (sawPostPromptEvent && receipt && receipt.turnId > baselineMaxTurn) completedReply = receipt;
       const events = extractFollowEvents(item, config.serverUrl, resolvedSessionId);
 
       for (const info of events) {
@@ -3133,6 +3254,7 @@ export function streamDshMuxReply(
 
         if (typeof info.turnStart === 'number') {
           currentTurnId = info.turnStart;
+          if (completedReply?.turnId !== currentTurnId) completedReply = undefined;
         }
 
         if (promptSubmitted) {
@@ -3546,6 +3668,7 @@ export function streamDshMuxReply(
 
     const startTurn = async () => {
       try {
+        if (settled || signal?.aborted) return;
         // Step 1: Ensure sessionId via HTTP POST unary carrier BEFORE opening WS
         const hasExplicitOverride = options?.sessionIdOverride !== undefined;
         let sessionId = hasExplicitOverride
@@ -3592,7 +3715,9 @@ export function streamDshMuxReply(
           storeSession(cacheKey, sessionId);
         }
 
+        if (settled || signal?.aborted) return;
         resolvedSessionId = sessionId;
+        receiptTracker = new ReplyCompletionTracker(config.serverUrl, sessionId);
         options?.onSessionResolved?.(sessionId);
 
         // Step 2: Upload binary/image/arbitrary attachments BEFORE opening WS follow
@@ -3678,8 +3803,7 @@ export function streamDshMuxReply(
           throw abortErr;
         }
 
-        // Step 3: Open WS follow stream (no artificial idle timeout) and then submit prompt
-        openFollowSocket(false, async () => {
+        const submitPrompt = async () => {
           const requestId = mintStreamId();
           const clientTimeZone = getClientTimeZone();
           sawPostPromptEvent = true;
@@ -3800,6 +3924,13 @@ export function streamDshMuxReply(
               succeed();
             }
           }
+        };
+
+        // Step 3: Open WS follow stream (no artificial idle timeout) and then submit prompt
+        openFollowSocket(false, () => {
+          if (settled || stopRequested || signal?.aborted) return Promise.resolve();
+          promptSubmission = submitPrompt();
+          return promptSubmission;
         });
       } catch (err) {
         fail(err instanceof Error ? err : new Error(String(err)));

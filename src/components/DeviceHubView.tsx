@@ -4,24 +4,19 @@ import {
   ArrowUpRight,
   Bell,
   Calendar,
-  Check,
   Clipboard,
-  Clock,
   Copy,
   FileText,
   FolderOpen,
   MapPin,
   MessageSquareText,
   RefreshCw,
-  Send,
-  ShieldCheck,
   Smartphone,
   Sparkles,
   Trash2,
 } from 'lucide-react';
 import type { DeviceCapabilityKey, DeviceContextConfig } from '../types/relay';
 import {
-  AGENT_DEVICE_PROTOCOL_PROMPT,
   captureCapabilityContext,
   clearDeviceNotifications,
   createDeviceCalendarEvent,
@@ -42,7 +37,6 @@ import {
   runNativeWatchCheck,
   sendLocalDeviceNotification,
   setDeviceAlarm,
-  setDeviceTimer,
   writeDeviceClipboard,
   type DeviceCalendarEvent,
   type DeviceFileEntry,
@@ -111,7 +105,6 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
   const [eventTitle, setEventTitle] = useState('');
   const [eventTime, setEventTime] = useState('15:00');
   const [loadingKey, setLoadingKey] = useState<string | null>(null);
-  const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [watchDiag, setWatchDiag] = useState<NativeWatchDiagnostics | null>(null);
   const [watchBusy, setWatchBusy] = useState(false);
 
@@ -279,17 +272,6 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
     }
   };
 
-  const handleQuickTimer = async (minutes: number) => {
-    setLoadingKey('alarm');
-    try {
-      await setDeviceTimer({ seconds: minutes * 60, message: `Relay ${minutes} 分钟倒计时`, skipUi: true });
-      onShowToast(`已启动系统 ${minutes} 分钟倒计时`);
-    } catch (err) {
-      onShowToast(err instanceof Error ? err.message : '启动倒计时失败');
-    } finally {
-      setLoadingKey(null);
-    }
-  };
 
   const handleLoadNotifications = async () => {
     setLoadingKey('notifications');
@@ -378,17 +360,6 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
       onShowToast(err instanceof Error ? err.message : '采集设备上下文失败');
     } finally {
       setLoadingKey(null);
-    }
-  };
-
-  const handleCopyProtocolPrompt = async () => {
-    try {
-      await writeDeviceClipboard(AGENT_DEVICE_PROTOCOL_PROMPT, 'Relay Agent Protocol');
-      setCopiedPrompt(true);
-      onShowToast('已复制云端 DSH Agent 手机接入协议，可直接发给你的助理');
-      window.setTimeout(() => setCopiedPrompt(false), 2000);
-    } catch {
-      onShowToast('复制失败，请稍后重试');
     }
   };
 
@@ -556,7 +527,7 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
           </div>
         </div>
 
-        {/* 2. System Alarm & Timer */}
+        {/* 2. System Alarm */}
         <div className="mac-card rounded-3xl p-5 flex flex-col justify-between space-y-3.5">
           <div>
             <div className="flex items-center justify-between gap-2">
@@ -593,19 +564,6 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
             </form>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {[15, 25, 45].map((mins) => (
-              <button
-                key={mins}
-                type="button"
-                onClick={() => void handleQuickTimer(mins)}
-                className="inline-flex min-h-[34px] items-center gap-1 rounded-xl border border-stone-200 bg-white px-2.5 text-[11px] font-medium text-zinc-600 hover:border-[#1B6EF3]/50 hover:text-[#1B6EF3] dark:border-zinc-700 dark:bg-[#181A20] dark:text-zinc-300"
-              >
-                <Clock className="h-3 w-3" />
-                <span>{mins} 分钟倒计时</span>
-              </button>
-            ))}
-          </div>
         </div>
 
         {/* 3. Calendar & Schedule */}
@@ -1061,44 +1019,7 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
         </div>
       </div>
 
-      {/* Cloud DSH Agent Bidirectional Protocol Card */}
-      <div className="mac-card rounded-3xl p-4.5 space-y-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-            <h3 className="text-sm font-semibold text-zinc-950 dark:text-zinc-50">云端协议</h3>
-          </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void handleCopyProtocolPrompt()}
-              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-stone-200 bg-white px-3 text-xs font-medium text-zinc-700 hover:bg-stone-50 dark:border-zinc-700 dark:bg-[#181A20] dark:text-zinc-200"
-            >
-              {copiedPrompt ? (
-                <Check className="h-3.5 w-3.5 text-emerald-600" />
-              ) : (
-                <Copy className="h-3.5 w-3.5" />
-              )}
-              <span>{copiedPrompt ? '已复制协议' : '复制协议提示词'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                onSendContextToAgent(
-                  `请把以下手机端能力协议记住并写入你的长期记忆/技能规范，之后需要帮我设闹钟、写日历、复制内容或读取手机日程/通知/位置时直接按格式输出即可：\n\n${AGENT_DEVICE_PROTOCOL_PROMPT}`
-                )
-              }
-              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl bg-zinc-950 px-3 text-xs font-medium text-white hover:bg-zinc-800 dark:bg-[#1B6EF3]"
-            >
-              <Send className="h-3.5 w-3.5" />
-              <span>一键教给云端助理</span>
-            </button>
-          </div>
-        </div>
-        <p className="text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
-          点击「一键教给云端助理」后，云端 Agent 输出 <code className="rounded bg-stone-100 px-1 py-0.5 font-mono-tabular text-[11px] dark:bg-zinc-800">```relay-action```</code> 会静默执行普通手机权限（闹钟、日历、通知栏、剪贴板、定位等），仅在涉及支付、密码、银行卡或验证码等敏感数据时弹出确认窗口。
-        </p>
-      </div>
+
     </div>
   );
 };

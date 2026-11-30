@@ -1,6 +1,18 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* User's reading preference: enlarge type without scaling spacing or icons. */
+@theme {
+  --text-xs: 0.9rem;
+  --text-sm: 1.05rem;
+  --text-base: 1.2rem;
+  --text-lg: 1.35rem;
+  --text-xl: 1.5rem;
+  --text-2xl: 1.8rem;
+  --text-3xl: 2.25rem;
+  --text-4xl: 2.7rem;
+}
+
 @layer base {
   :root {
     --font-sans: 'Plus Jakarta Sans', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, sans-serif;
@@ -51,7 +63,7 @@
       0 14px 36px -8px rgba(15, 23, 42, 0.11);
 
     /* Layout Geometry */
-    --relay-radius: 22px;
+    --relay-radius: 15px;
     --relay-gap: 12px;
     --relay-tile-pad: 16px;
     --relay-tile-min-h: 132px;
@@ -98,10 +110,55 @@
   }
 
   body {
+    font-size: 19.2px;
     background-color: var(--relay-bg);
     color: var(--relay-text);
     overscroll-behavior-y: none;
   }
+}
+
+/* Arbitrary Tailwind pixel sizes also follow the 120% type preference. */
+[class~="text-[8px]"] { font-size: 9.6px; }
+[class~="text-[9px]"] { font-size: 10.8px; }
+[class~="text-[10px]"] { font-size: 12px; }
+[class~="text-[11px]"] { font-size: 13.2px; }
+[class~="text-[12px]"] { font-size: 14.4px; }
+[class~="text-[12.5px]"] { font-size: 15px; }
+[class~="text-[13px]"] { font-size: 15.6px; }
+[class~="text-[13.5px]"] { font-size: 16.2px; }
+[class~="text-[14px]"] { font-size: 16.8px; }
+[class~="text-[15px]"] { font-size: 18px; }
+[class~="text-[17px]"] { font-size: 20.4px; }
+[class~="text-[18px]"] { font-size: 21.6px; }
+
+button, input, textarea, select, [class*="rounded"],
+.board-tile, .muse-card, .muse-pill, .mini-tile, .mac-card,
+.settings-grain-tile, .chat-bubble-user, .chat-bubble-assistant, .chat-composer-glass {
+  border-radius: 15px !important;
+}
+
+.relay-agent-avatar { border-radius: 50% !important; }
+.relay-mobile-nav-dock { padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 12px); }
+
+.chat-floating-header {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 30;
+  padding: calc(env(safe-area-inset-top, 0px) + 12px) 16px 30px;
+  pointer-events: none;
+  background: linear-gradient(to bottom, #fff 0%, rgba(255,255,255,.98) 60%, rgba(255,255,255,0) 100%);
+}
+.chat-floating-header > div { pointer-events: auto; }
+.dark .chat-floating-header {
+  background: linear-gradient(to bottom, #0e1014 0%, rgba(14,16,20,.98) 60%, rgba(14,16,20,0) 100%);
+}
+.chat-message-stream {
+  padding-top: calc(env(safe-area-inset-top, 0px) + 128px);
+  scroll-padding-top: calc(env(safe-area-inset-top, 0px) + 128px);
+  overscroll-behavior-y: contain;
+}
+@media (min-width: 640px) {
+  .chat-floating-header { padding-left: 24px; padding-right: 24px; }
 }
 
 .font-mono-tabular {
@@ -337,7 +394,7 @@
   color: #111827;
   border-radius: 10px;
   padding: 4px 8px;
-  font-size: 11px;
+  font-size: 13.2px;
   font-weight: 500;
   box-shadow: 0 6px 18px rgba(15, 23, 42, 0.12);
 }

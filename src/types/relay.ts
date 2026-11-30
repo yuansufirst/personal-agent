@@ -347,6 +347,15 @@ export interface AgentToolStep {
   output?: string;
 }
 
+/** Evidence that the final message and its successful turn/end were both received. */
+export interface ReplyReceiptTarget {
+  serverUrl: string;
+  sessionId: string;
+  turnId: number;
+  messageSeq: number;
+  turnEndSeq: number;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -356,6 +365,7 @@ export interface ChatMessage {
   turnId?: number;
   /** Committed session log sequence of the last event that produced this message. */
   seq?: number;
+  replyReceipt?: ReplyReceiptTarget;
   attachments?: ChatAttachment[];
   cards?: InteractiveCard[];
   thinking?: string;

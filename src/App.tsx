@@ -7,7 +7,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Check,
-  Hash,
   Pencil,
   Search,
   ShieldAlert,
@@ -43,14 +42,18 @@ import type {
 import { streamAgentReply } from './services/agentClient';
 import { buildFiveCardsShowcase } from './services/cardProtocol';
 import {
+  cancelDshSession,
   fetchDshSessionState,
   followDshSessionLive,
   listDshSessions,
   loadDshSessionHistory,
   mergeHistoryLists,
   resetDshSession,
+  sanitizeChatMessages,
+  sendDshDeliveryAck,
   stripAutoInjectedHeaders,
 } from './services/dshMuxClient';
+import { DeliveryReceiptQueue } from './services/deliveryReceipts';
 import { ChatView } from './components/ChatView';
 import { GoalsView } from './components/GoalsView';
 import { SpaceView } from './components/SpaceView';
@@ -100,7 +103,6 @@ import {
 import {
   applyAgentUpdatesToAppState,
   buildAppStateContextHeader,
-  buildManualAppStateSyncPrompt,
   formatSyncToast,
   inferGoalCategory,
 } from './services/agentSyncProtocol';
@@ -234,8 +236,8 @@ function sanitizeSessionsForStorage(sessions: SessionRecord[]): SessionRecord[] 
   }));
 }
 
-export default function App() {
-  const [activeTab, setActiveTab] = useState<TabKey>('chat');
+export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {}) {
+  const [activeTab, setActiveTab] = useState<TabKey>(initialTab);
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     const saved = loadFromStorage<string | null>(STORAGE_KEYS.theme, null);
     if (saved === 'dark') return true;
@@ -253,15 +255,10 @@ export default function App() {
 
   const [sessions, setSessions] = useState<SessionRecord[]>(() => {
     const savedRaw = loadFromStorage<SessionRecord[]>(STORAGE_KEYS.sessions, []);
-    // 旧版本会把注入的 [手机实时情境] 块存进本地缓存，这里一次性洗干净，
-    // 否则装的再新的包，历史气泡仍然带着前缀。
+    // Clean old injected headers and scheduler prompts before cached bubbles render.
     const saved = savedRaw.map((s) => ({
       ...s,
-      messages: s.messages.map((m) =>
-        m.role === 'user' && m.content
-          ? { ...m, content: stripAutoInjectedHeaders(m.content) }
-          : m
-      ),
+      messages: sanitizeChatMessages(s.messages),
     }));
     if (saved.length > 0) return saved;
     const initialCfg = loadFromStorage(STORAGE_KEYS.config, DEFAULT_CONNECTION_CONFIG);
@@ -346,12 +343,10 @@ export default function App() {
   const [sensitiveConfirmQueue, setSensitiveConfirmQueue] = useState<SensitiveConfirmRequest[]>(
     []
   );
-  const [isSyncingCalendar, setIsSyncingCalendar] = useState(false);
   const activeSensitiveConfirm = sensitiveConfirmQueue[0] ?? null;
 
   // Sidebar session helpers
   const [sidebarSearch, setSidebarSearch] = useState('');
-  const [showSidebarBind, setShowSidebarBind] = useState(false);
   const [sidebarBindInput, setSidebarBindInput] = useState('');
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
@@ -365,6 +360,15 @@ export default function App() {
   const [inPlaceBaselineMsgCount, setInPlaceBaselineMsgCount] = useState<number>(0);
 
   const abortRef = useRef<AbortController | null>(null);
+  const stopTurnRef = useRef<{
+    localId: string;
+    assistantId: string;
+    controller: AbortController;
+    stop?: () => Promise<void>;
+  } | null>(null);
+  const stopInFlightRef = useRef(false);
+  const [stoppingSessionId, setStoppingSessionId] = useState<string | null>(null);
+  const [liveFollowingSessionId, setLiveFollowingSessionId] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const inPlaceSpeechRef = useRef<SpeechSessionHandle | null>(null);
   const inPlaceDiscardRef = useRef<boolean>(false);
@@ -386,6 +390,29 @@ export default function App() {
   const sendMessageRef = useRef<(text: string, attachments?: ChatAttachment[]) => Promise<void>>(
     async () => {}
   );
+  const deliveryReceiptQueue = useMemo(() =>
+    config.mode === 'dsh-bridge' && config.serverUrl.trim()
+      ? new DeliveryReceiptQueue(config.serverUrl, localStorage, (ack) => sendDshDeliveryAck(config, ack))
+      : null,
+  [config]);
+
+  useEffect(() => {
+    if (!deliveryReceiptQueue) return;
+    deliveryReceiptQueue.resume();
+    const retry = () => {
+      if (document.visibilityState === 'visible') void deliveryReceiptQueue.flush(true);
+    };
+    const online = () => { void deliveryReceiptQueue.flush(true); };
+    window.addEventListener('online', online);
+    window.addEventListener('focus', retry);
+    document.addEventListener('visibilitychange', retry);
+    return () => {
+      deliveryReceiptQueue.dispose();
+      window.removeEventListener('online', online);
+      window.removeEventListener('focus', retry);
+      document.removeEventListener('visibilitychange', retry);
+    };
+  }, [deliveryReceiptQueue]);
 
   useEffect(() => {
     briefingsRef.current = briefings;
@@ -490,15 +517,18 @@ export default function App() {
 
   useEffect(() => {
     try {
+      const storedSessions = sanitizeSessionsForStorage(sessions);
       localStorage.setItem(
         STORAGE_KEYS.sessions,
-        JSON.stringify(sanitizeSessionsForStorage(sessions))
+        JSON.stringify(storedSessions)
       );
       localStorage.setItem(STORAGE_KEYS.activeSessionId, JSON.stringify(activeSession.id));
+      // Acknowledge only complete replies that have actually been saved on this device.
+      deliveryReceiptQueue?.enqueue(storedSessions.flatMap((session) => session.messages));
     } catch {
       // Ignore quota errors
     }
-  }, [sessions, activeSession.id]);
+  }, [sessions, activeSession.id, deliveryReceiptQueue]);
 
   useEffect(() => {
     localStorage.setItem(STORAGE_KEYS.goals, JSON.stringify(goals));
@@ -572,7 +602,6 @@ export default function App() {
         return;
       }
 
-      if (!silent) setIsSyncingCalendar(true);
       try {
         if (silent) {
           const perms = await getDevicePermissions();
@@ -598,8 +627,6 @@ export default function App() {
         if (!silent) {
           showToast(err instanceof Error ? err.message : '读取系统日历失败');
         }
-      } finally {
-        if (!silent) setIsSyncingCalendar(false);
       }
     },
     [showToast]
@@ -926,13 +953,17 @@ export default function App() {
   };
 
   const handleSelectSession = async (targetId: string) => {
+    if (stopInFlightRef.current) {
+      showToast('正在请求停止云端 Agent，请稍候');
+      return false;
+    }
     if (abortRef.current) {
       abortRef.current.abort();
       setIsStreaming(false);
     }
 
     const target = sessions.find((s) => s.id === targetId);
-    if (!target) return;
+    if (!target) return false;
 
     setActiveSessionId(target.id);
     setActiveTab('chat');
@@ -959,10 +990,14 @@ export default function App() {
               : s
           )
         );
+      } catch (error) {
+        showToast(error instanceof Error ? error.message : '载入会话失败，请检查连接后重试');
+        return false;
       } finally {
         setIsLoadingHistory(false);
       }
     }
+    return true;
   };
 
   // Sync ONLY the current active session's context & messages from cloud (no workspace-wide list fetch, strict deduplication)
@@ -1053,6 +1088,7 @@ export default function App() {
     const controller = new AbortController();
     liveFollowAbortRef.current = controller;
     liveFollowSidRef.current = sid;
+    setLiveFollowingSessionId(sid);
     const bubbleId = `live-${Date.now()}`;
     void followDshSessionLive(
       config,
@@ -1080,8 +1116,11 @@ export default function App() {
                     ? {
                         ...m,
                         content:
-                          update.liveText!.length >= m.content.length ? update.liveText! : m.content,
+                          update.replyReceipt || update.liveText!.length >= m.content.length
+                            ? update.liveText! : m.content,
                         turnId: m.turnId ?? update.turnId,
+                        seq: update.replyReceipt?.messageSeq ?? m.seq,
+                        replyReceipt: update.replyReceipt ?? m.replyReceipt,
                         streaming: !update.done,
                       }
                     : m
@@ -1095,6 +1134,8 @@ export default function App() {
                     content: update.liveText!,
                     timestamp: nowTimeString(),
                     turnId: update.turnId,
+                    seq: update.replyReceipt?.messageSeq,
+                    replyReceipt: update.replyReceipt,
                     streaming: !update.done,
                   },
                 ];
@@ -1105,6 +1146,7 @@ export default function App() {
         );
         if (update.done) {
           liveFollowAbortRef.current = null;
+          setLiveFollowingSessionId(null);
           // 结束后补一次快照：拿最终文本/卡片并把 streaming 落下来
           void syncOnResumeRef.current(true);
         }
@@ -1113,6 +1155,7 @@ export default function App() {
     ).catch(() => {
       if (controller.signal.aborted) return;
       liveFollowAbortRef.current = null;
+      setLiveFollowingSessionId(null);
       void (async () => {
         // 连接失败时只重试一次；仍失败就退回一次快照同步，不做轮询
         const state = liveFollowRetryRef.current < 1 ? await fetchDshSessionState(config, sid) : null;
@@ -1189,13 +1232,17 @@ export default function App() {
 
   const handleBindSessionId = async (remoteSessionId: string) => {
     const clean = remoteSessionId.trim();
-    if (!clean) return;
+    if (!clean) return false;
+    if (isStreaming || stoppingSessionId) {
+      showToast('请先停止当前回复，再接入其他会话');
+      return false;
+    }
 
     const existing = sessions.find((s) => s.remoteSessionId === clean || s.id === clean);
     if (existing) {
-      await handleSelectSession(existing.id);
+      if (!(await handleSelectSession(existing.id))) return false;
       showToast(`已切换到会话 ${clean.slice(0, 8)}`);
-      return;
+      return true;
     }
 
     const created = createEmptySession(clean);
@@ -1225,10 +1272,14 @@ export default function App() {
               : s
           )
         );
+      } catch (error) {
+        showToast(error instanceof Error ? error.message : '载入会话失败，请检查连接后重试');
+        return false;
       } finally {
         setIsLoadingHistory(false);
       }
     }
+    return true;
   };
 
   const handleRenameSession = (sessionId: string, nextTitle: string) => {
@@ -1253,6 +1304,10 @@ export default function App() {
   };
 
   const handleNewSession = () => {
+    if (stopInFlightRef.current) {
+      showToast('正在请求停止云端 Agent，请稍候');
+      return;
+    }
     if (abortRef.current) abortRef.current.abort();
     setIsStreaming(false);
     resetDshSession(config);
@@ -1265,9 +1320,14 @@ export default function App() {
   };
 
   const handleSendMessage = async (text: string, attachments?: ChatAttachment[]) => {
+    if (stopInFlightRef.current) {
+      showToast('正在请求停止云端 Agent，请稍候');
+      return;
+    }
     // 新回合开始，先停掉锁屏恢复用的一次性接续流，避免同一轮两个更新源
     liveFollowAbortRef.current?.abort();
     liveFollowAbortRef.current = null;
+    setLiveFollowingSessionId(null);
     liveFollowRetryRef.current = 0;
     if (isStreaming && abortRef.current) {
       abortRef.current.abort();
@@ -1315,6 +1375,10 @@ export default function App() {
 
     const controller = new AbortController();
     abortRef.current = controller;
+    const turnControl: NonNullable<typeof stopTurnRef.current> = {
+      localId: currentSessionId, assistantId, controller,
+    };
+    stopTurnRef.current = turnControl;
 
     const effectiveConfig: ConnectionConfig =
       config.mode === 'dsh-bridge'
@@ -1343,11 +1407,13 @@ export default function App() {
       let appliedTurnSync = false;
       let dispatchedDeviceActions = false;
 
+      controller.signal.throwIfAborted();
       await streamAgentReply(
         promptToSend,
         nextHistory,
         effectiveConfig,
         (chunk) => {
+          if (controller.signal.aborted) return;
           // Hide ordinary device-action permission cards in chat (they execute silently;
           // only genuinely sensitive data triggers a confirmation dialog)
           const visibleCards = chunk.cards
@@ -1360,6 +1426,8 @@ export default function App() {
                 ? {
                     ...m,
                     turnId: chunk.turnId ?? m.turnId,
+                    seq: chunk.replyReceipt?.messageSeq ?? m.seq,
+                    replyReceipt: chunk.replyReceipt ?? m.replyReceipt,
                     content: chunk.text,
                     thinking: chunk.thinking ?? m.thinking,
                     toolSteps: chunk.toolSteps ?? m.toolSteps,
@@ -1469,6 +1537,7 @@ export default function App() {
         {
           attachments,
           sessionIdOverride: currentRemoteId || '',
+          onStopReady: (stop) => { turnControl.stop = stop; },
           onSessionResolved: (resolvedRemoteId) => {
             setSessions((prev) =>
               prev.map((s) =>
@@ -1500,28 +1569,19 @@ export default function App() {
         );
       }
     } finally {
-      setIsStreaming(false);
-      abortRef.current = null;
-      void releaseNativeAwake();
+      updateSessionMessages(currentSessionId, (prev) =>
+        prev.map((m) => m.id === assistantId ? { ...m, streaming: false } : m)
+      );
+      // An older disconnected request must not clear a newer turn's controls.
+      if (abortRef.current === controller) {
+        setIsStreaming(false);
+        abortRef.current = null;
+        stopTurnRef.current = null;
+        void releaseNativeAwake();
+      }
     }
   };
   sendMessageRef.current = handleSendMessage;
-
-  // Optional manual sync trigger (automatic reading already happens on every message)
-  const handleManualSyncStateWithAgent = () => {
-    const prompt = buildManualAppStateSyncPrompt({
-      goals: goalsRef.current,
-      reminders: remindersRef.current,
-      briefings: briefingsRef.current,
-      healthLog: healthLogRef.current,
-      healthConfig: healthConfigRef.current,
-    });
-    if (activeTab !== 'chat') {
-      setInPlaceMiniReplyPrompt('同步任务与进度');
-      setInPlaceBaselineMsgCount(messages.length);
-    }
-    void handleSendMessage(prompt);
-  };
 
   const handleSelectLibraryPopover = (dest: LibraryPopoverDestination) => {
     if (dest === 'research') {
@@ -1559,13 +1619,40 @@ export default function App() {
               : 'phone'
           : null;
 
-  const handleStopStreaming = () => {
-    if (abortRef.current) {
-      abortRef.current.abort();
-      setIsStreaming(false);
-      updateSessionMessages(activeSession.id, (prev) =>
-        prev.map((m) => (m.streaming ? { ...m, streaming: false } : m))
-      );
+  const handleStopStreaming = async () => {
+    if (stopInFlightRef.current) return;
+    const localId = activeSession.id;
+    const turn = stopTurnRef.current?.localId === localId ? stopTurnRef.current : null;
+    const remoteId = (activeSession.remoteSessionId || '').trim();
+    const liveController = liveFollowSidRef.current === remoteId ? liveFollowAbortRef.current : null;
+    stopInFlightRef.current = true;
+    setStoppingSessionId(localId);
+    try {
+      if (turn) {
+        // The transport waits for any in-flight prompt admission before cancelling.
+        // Abort the local subscription only after the cloud acknowledges Stop.
+        await turn.stop?.();
+        turn.controller.abort();
+      } else if (config.mode === 'dsh-bridge') {
+        await cancelDshSession(config, remoteId);
+      }
+      liveController?.abort();
+      if (liveFollowAbortRef.current === liveController) {
+        liveFollowAbortRef.current = null;
+        setLiveFollowingSessionId(null);
+      }
+      updateSessionMessages(localId, (prev) => prev.map((m) =>
+        m.streaming || m.id === turn?.assistantId
+          ? { ...m, streaming: false, content: m.content || '已停止' } : m
+      ));
+      showToast(config.mode === 'dsh-bridge' && (turn?.stop || !turn)
+        ? '云端已接受停止请求' : '已停止');
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : '网络请求失败';
+      showToast(`停止云端 Agent 失败：${detail}。可以再次点击停止重试。`);
+    } finally {
+      stopInFlightRef.current = false;
+      setStoppingSessionId(null);
     }
   };
 
@@ -1983,35 +2070,6 @@ export default function App() {
     showToast('已同步到「日程」并安排通知栏提醒');
   };
 
-  const handleAddReminder = (item: Omit<ReminderItem, 'id' | 'completed'>) => {
-    const timing = parseScheduleTiming({
-      startAtMs: item.startAtMs,
-      endAtMs: item.endAtMs,
-      dueLabel: item.dueLabel,
-      dayGroup: item.dayGroup,
-      allDay: item.allDay,
-    });
-    const created: ReminderItem = {
-      ...item,
-      id: `rem-${Date.now()}`,
-      completed: false,
-      dueLabel: timing.dueLabel,
-      dayGroup: timing.dayGroup,
-      startAtMs: timing.startAtMs,
-      endAtMs: timing.endAtMs,
-      allDay: timing.allDay,
-      source: item.source || 'reminder',
-      origin: item.origin || 'user',
-    };
-    setReminders((prev) => pruneExpiredSchedules([created, ...prev]).items);
-  };
-
-  const handleDeleteReminder = (id: string) => {
-    void cancelLocalDeviceNotification(id);
-    setReminders((prev) => prev.filter((r) => r.id !== id));
-    showToast('已删除该提醒');
-  };
-
   // Approval card handler
   const handleResolveApproval = (actionId: string, decision: 'approved' | 'rejected') => {
     const action = messages
@@ -2190,9 +2248,7 @@ export default function App() {
     showToast('已展示全部 5 种交互卡片');
   };
 
-  const pendingGoalsOrReminders =
-    reminders.filter((r) => !r.completed && r.dayGroup === 'today').length +
-    goals.filter((g) => g.status === 'active').length;
+  const activeGoalsCount = goals.filter((g) => g.status === 'active').length;
 
   const activeFeedsCount =
     briefings.length + reminders.filter((r) => !r.completed).length;
@@ -2205,7 +2261,7 @@ export default function App() {
   }[] = [
     { key: 'chat', label: 'Main chat', Icon: NavChatIcon },
     { key: 'research', label: 'Feeds', Icon: NavFeedsIcon, badge: activeFeedsCount },
-    { key: 'goals', label: 'Goals', Icon: NavGoalsIcon, badge: pendingGoalsOrReminders },
+    { key: 'goals', label: 'Goals', Icon: NavGoalsIcon, badge: activeGoalsCount },
     { key: 'lab', label: 'Research', Icon: NavLabIcon },
     { key: 'health', label: 'Health', Icon: NavHealthIcon },
     { key: 'space', label: 'Library', Icon: NavLibraryIcon },
@@ -2239,7 +2295,7 @@ export default function App() {
           <img
             src={avatarSrc}
             alt={agentProfile.name}
-            className="h-9 w-9 shrink-0 rounded-full object-cover ring-1 ring-black/[0.08] dark:ring-white/15"
+            className="relay-agent-avatar h-9 w-9 shrink-0 rounded-full object-cover ring-1 ring-black/[0.08] dark:ring-white/15"
           />
           <div className="min-w-0">
             <div className="truncate text-[15px] font-semibold tracking-tight text-[var(--relay-text)]">
@@ -2315,34 +2371,22 @@ export default function App() {
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[22px] border border-black/[0.08] bg-white shadow-xs dark:border-white/10 dark:bg-zinc-900">
         <div className="flex items-center justify-between border-b border-black/[0.06] px-3.5 py-2.5 dark:border-white/10">
           <span className="text-[11px] font-semibold tracking-wider text-[var(--relay-text-muted)] uppercase">
-            CHATS
+            Chat
           </span>
           <div className="flex items-center gap-0.5">
             {config.mode === 'dsh-bridge' && (
               <>
                 <button
                   type="button"
-                  onClick={() => setShowSidebarBind((v) => !v)}
-                  aria-label="Session ID"
-                  className={`flex h-7 w-7 items-center justify-center rounded-full transition-colors ${
-                    showSidebarBind
-                      ? 'bg-zinc-100 text-[#1B6EF3] dark:bg-zinc-800'
-                      : 'text-[var(--relay-text-muted)] hover:bg-zinc-100 hover:text-[var(--relay-text)] dark:hover:bg-zinc-800'
-                  }`}
-                >
-                  <Hash className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleSyncCurrentSession()}
-                  disabled={isLoadingHistory}
-                  aria-label="同步当前会话"
-                  title="同步当前会话上下文"
+                  onClick={() => void handleRefreshSessions(false)}
+                  disabled={isLoadingSessions}
+                  aria-label="刷新会话列表"
+                  title="刷新云端会话列表"
                   className="flex h-7 w-7 items-center justify-center rounded-full text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-950 disabled:opacity-50 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
                 >
                   <ArrowsClockwise
                     weight="regular"
-                    className={`h-3.5 w-3.5 ${isLoadingHistory ? 'animate-spin' : ''}`}
+                    className={`h-3.5 w-3.5 ${isLoadingSessions ? 'animate-spin' : ''}`}
                   />
                 </button>
               </>
@@ -2351,14 +2395,18 @@ export default function App() {
         </div>
 
         <div className="flex min-h-0 flex-1 flex-col px-2.5 pt-2">
-          {showSidebarBind && config.mode === 'dsh-bridge' && (
+          {(
             <form
-              onSubmit={(e) => {
+              onSubmit={async (e) => {
                 e.preventDefault();
                 if (!sidebarBindInput.trim()) return;
-                void handleBindSessionId(sidebarBindInput);
-                setSidebarBindInput('');
-                setShowSidebarBind(false);
+                if (config.mode !== 'dsh-bridge') {
+                  setDrawerOpen(false);
+                  setConnectionOpen(true);
+                  showToast('先连接云端 Agent，即可接入已有 Session ID');
+                  return;
+                }
+                if (await handleBindSessionId(sidebarBindInput)) setSidebarBindInput('');
               }}
               className="mb-2 flex items-center gap-1.5"
             >
@@ -2367,14 +2415,15 @@ export default function App() {
                 value={sidebarBindInput}
                 onChange={(e) => setSidebarBindInput(e.target.value)}
                 placeholder="粘贴 Session ID…"
+                aria-label="接入会话 Session ID"
                 className="min-h-[34px] min-w-0 flex-1 rounded-xl border border-black/[0.09] bg-zinc-50 px-2.5 font-mono-tabular text-[11px] text-[var(--relay-text)] placeholder:text-[var(--relay-text-faint)] focus:border-[#1B6EF3] focus:bg-white focus:outline-none dark:border-white/12 dark:bg-zinc-800"
               />
               <button
                 type="submit"
-                disabled={!sidebarBindInput.trim()}
+                disabled={!sidebarBindInput.trim() || isLoadingHistory || isStreaming || Boolean(stoppingSessionId)}
                 className="min-h-[34px] shrink-0 rounded-xl bg-zinc-900 px-2.5 text-[11px] font-semibold text-white disabled:opacity-40 dark:bg-[#1B6EF3]"
               >
-                接入
+                {isLoadingHistory ? '载入中' : '接入'}
               </button>
             </form>
           )}
@@ -2445,6 +2494,11 @@ export default function App() {
                         <div className="mt-0.5 font-mono-tabular text-[10px] text-[var(--relay-text-faint)]">
                           {s.source === 'remote' ? '云端' : '本地'} · {s.updatedAt}
                         </div>
+                        {s.remoteSessionId && (
+                          <div className="mt-0.5 truncate font-mono-tabular text-[10px] text-[var(--relay-text-faint)]" title={s.remoteSessionId}>
+                            {s.remoteSessionId}
+                          </div>
+                        )}
                       </button>
 
                       <div className="flex items-center gap-0.5 opacity-70 sm:opacity-0 transition-opacity sm:group-hover:opacity-100">
@@ -2551,22 +2605,17 @@ export default function App() {
         >
           <ChatView
             messages={messages}
-            sessions={sessions}
             activeSession={activeSession}
             agentProfile={agentProfile}
-            isLoadingSessions={isLoadingSessions}
             isLoadingHistory={isLoadingHistory}
             config={config}
-            isStreaming={isStreaming}
+            isStreaming={isStreaming || stoppingSessionId === activeSession.id || Boolean(
+              liveFollowingSessionId && liveFollowingSessionId === activeSession.remoteSessionId
+            )}
+            isStopping={stoppingSessionId === activeSession.id}
             onSendMessage={handleSendMessage}
             onStopStreaming={handleStopStreaming}
             onNewSession={handleNewSession}
-            onSelectSession={handleSelectSession}
-            onDeleteSession={handleDeleteSession}
-            onRefreshSessions={() => void handleRefreshSessions(false)}
-            onSyncCurrentSession={() => void handleSyncCurrentSession()}
-            isSyncingCurrentSession={isLoadingHistory}
-            onBindSessionId={(id) => void handleBindSessionId(id)}
             onOpenSettings={() => setSettingsOpen(true)}
             onOpenDrawer={() => setDrawerOpen(true)}
             onToggleSaveBriefing={handleToggleSaveBriefing}
@@ -2607,7 +2656,6 @@ export default function App() {
             briefings={briefings}
             reminders={reminders}
             agentProfile={agentProfile}
-            isFetchingDigest={isFetchingDigest}
             isVoiceActive={isInPlaceVoiceActive}
             onOpenDrawer={() => setDrawerOpen(true)}
             onTapAvatar={handleTapAvatarInPlace}
@@ -2616,7 +2664,6 @@ export default function App() {
             onToggleReminder={handleToggleReminderById}
             onSnoozeReminder={handleSnoozeReminderById}
             onAskAboutReminder={handleAskAboutReminder}
-            onFetchFreshDigest={handleFetchFreshDigest}
           />
         </div>
 
@@ -2654,24 +2701,14 @@ export default function App() {
         >
           <GoalsView
             goals={goals}
-            reminders={reminders}
-            config={config}
             agentProfile={agentProfile}
             isVoiceActive={isInPlaceVoiceActive}
-            isSyncingCalendar={isSyncingCalendar}
             onOpenDrawer={() => setDrawerOpen(true)}
             onTapAvatar={handleTapAvatarInPlace}
-            onSyncStateWithAgent={handleManualSyncStateWithAgent}
-            onSyncCalendar={() => void syncSystemCalendarSchedules(false)}
             onAddGoal={handleAddGoal}
             onToggleMilestone={handleToggleMilestone}
-            onReorderGoals={setGoals}
             onDeleteGoal={handleDeleteGoal}
             onDelegateGoal={handleDelegateGoal}
-            onAddReminder={handleAddReminder}
-            onToggleReminder={handleToggleReminderById}
-            onSnoozeReminder={handleSnoozeReminderById}
-            onDeleteReminder={handleDeleteReminder}
             onShowToast={showToast}
           />
         </div>
@@ -2775,7 +2812,7 @@ export default function App() {
       />
 
       {/* Mobile Floating 4-Icon Muse Capsule Navigation Bar (Crisp Monochrome) */}
-      <div className="shrink-0 px-3.5 pt-0.5 pb-2.5 pb-safe lg:hidden">
+      <div className="relay-mobile-nav-dock shrink-0 px-4 pt-1 lg:hidden">
         <nav
           aria-label="主导航"
           className="muse-pill mx-auto grid h-[56px] max-w-[440px] grid-cols-4 items-center rounded-[28px] px-2"

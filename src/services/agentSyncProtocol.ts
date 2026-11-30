@@ -234,22 +234,6 @@ export function buildAppStateContextHeader(input: AppStateSnapshotInput): string
   return `${lines.join('\n')}\n---\n`;
 }
 
-/**
- * Optional manual trigger prompt when the user taps the explicit "Sync" button.
- */
-export function buildManualAppStateSyncPrompt(input: AppStateSnapshotInput): string {
-  const activeReminders = pruneExpiredSchedules(input.reminders).items;
-  const pendingRem = activeReminders.filter((r) => !r.completed).length;
-  const doneRem = activeReminders.filter((r) => r.completed).length;
-  const totalMs = input.goals.reduce((acc, g) => acc + g.milestones.length, 0);
-  const doneMs = input.goals.reduce(
-    (acc, g) => acc + g.milestones.filter((m) => m.done).length,
-    0
-  );
-
-  return `请读取我最新的 App 完成情况（待办/日程 ${pendingRem} 条未完成 / ${doneRem} 条已完成；目标里程碑 ${doneMs}/${totalMs} 已完成），根据当前进度帮我新增、修改或清理接下来的提醒、目标或简报（请用 \`\`\`relay-sync 返回，我会直接自动同步进界面并更新通知栏提醒）。`;
-}
-
 export interface AppliedSyncSummary {
   addedBriefings: number;
   deletedBriefings: number;

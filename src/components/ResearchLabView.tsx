@@ -151,15 +151,9 @@ export const ResearchLabView: React.FC<ResearchLabViewProps> = ({
               <h1 className="text-[18px] font-semibold tracking-tight text-[var(--relay-text)] leading-tight">
                 Research
               </h1>
-              <p className="text-[12px] text-[var(--relay-text-faint)]">
-                Papers, experiments &amp; ideas
-              </p>
             </div>
           </div>
 
-          <span className="font-mono-tabular text-xs font-medium text-[var(--relay-text-muted)]">
-            {items.length} items
-          </span>
         </div>
 
         {/* 3-Column Compact Metrics */}
@@ -264,14 +258,6 @@ export const ResearchLabView: React.FC<ResearchLabViewProps> = ({
                     <span className="font-medium text-zinc-700 dark:text-zinc-300">
                       {CATEGORY_LABELS[item.category]}
                     </span>
-                    <span aria-hidden="true">·</span>
-                    <span>{STATUS_LABELS[item.status]}</span>
-                    {item.venueOrSource && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span className="truncate">{item.venueOrSource}</span>
-                      </>
-                    )}
                   </div>
                   <h2 className="mt-1 line-clamp-2 text-[15px] font-semibold leading-snug text-[var(--relay-text)]">
                     {item.title}
@@ -299,18 +285,6 @@ export const ResearchLabView: React.FC<ResearchLabViewProps> = ({
                 </div>
               </div>
 
-              {/* Progress Track */}
-              <div className="mt-3 flex items-center gap-3">
-                <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-800">
-                  <div
-                    className="h-full rounded-full bg-zinc-900 transition-all duration-300 dark:bg-zinc-200"
-                    style={{ width: `${Math.max(0, Math.min(100, item.progress))}%` }}
-                  />
-                </div>
-                <span className="font-mono-tabular text-[11px] text-[var(--relay-text-faint)]">
-                  {item.progress}%
-                </span>
-              </div>
             </article>
           ))}
         </section>

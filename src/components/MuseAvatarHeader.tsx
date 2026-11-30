@@ -56,7 +56,7 @@ export const MuseAvatarHeader: React.FC<MuseAvatarHeaderProps> = ({
             <img
               src={avatarSrc}
               alt={aiName}
-              className={`relative h-14 w-14 rounded-full object-cover shadow-sm ring-2 transition-all ${
+              className={`relay-agent-avatar relative h-14 w-14 rounded-full object-cover shadow-sm ring-2 transition-all ${
                 isVoiceActive
                   ? 'ring-sky-500 shadow-sky-500/25'
                   : 'ring-white group-hover:ring-sky-300/80 dark:ring-zinc-800'
@@ -86,7 +86,7 @@ export const MuseAvatarHeader: React.FC<MuseAvatarHeaderProps> = ({
           </span>
         </div>
 
-        <span className="-mt-1.5 relative z-10 rounded-full border border-black/[0.07] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[var(--relay-text)] shadow-xs dark:border-white/12 dark:bg-zinc-900">
+        <span className="-mt-1.5 relative z-10 max-w-[180px] truncate rounded-full border border-black/[0.07] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[var(--relay-text)] shadow-xs dark:border-white/12 dark:bg-zinc-900">
           {aiName}
         </span>
       </motion.button>

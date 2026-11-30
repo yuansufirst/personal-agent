@@ -5,10 +5,17 @@
   "type": "module",
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
+    "studio": "vite --config vite.studio.config.ts --host 127.0.0.1 --port 3100 --open /ui-studio.html",
+    "build:studio": "vite build --config vite.studio.config.ts",
+    "preview:studio": "vite preview --config vite.studio.config.ts --host 127.0.0.1 --port 3100",
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
+    "test:messages": "tsx --test tests/dshMessages.test.ts",
+    "test:stop": "tsx --test tests/dshStop.test.ts",
+    "test:receipts": "tsx --test tests/deliveryReceipts.test.ts",
+    "test:studio": "tsx --test tests/studioModel.test.ts",
     "cap:sync": "CAPACITOR_BUILD=1 VITE_BASE=/ vite build && npx cap sync android"
   },
   "dependencies": {

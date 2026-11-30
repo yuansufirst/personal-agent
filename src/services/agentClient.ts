@@ -6,6 +6,7 @@ import type {
   ChatMessage,
   ConnectionConfig,
   InteractiveCard,
+  ReplyReceiptTarget,
 } from '../types/relay';
 import {
   streamDshMuxReply,
@@ -24,6 +25,7 @@ export interface AgentReplyChunk {
   text: string;
   /** dsh turn id of the live attempt, when the server exposes it. */
   turnId?: number;
+  replyReceipt?: ReplyReceiptTarget;
   cards?: InteractiveCard[];
   syncPayloads?: AgentAppSyncPayload[];
   attachments?: ChatAttachment[];

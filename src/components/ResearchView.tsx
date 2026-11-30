@@ -6,7 +6,6 @@ import type { AgentProfile, BriefingItem, ReminderItem } from '../types/relay';
 import { MuseAvatarHeader } from './MuseAvatarHeader';
 import { Feed3DIcon } from './Feed3DIcons';
 import {
-  ArrowsClockwise,
   Clock,
   FeedBookmarkIcon,
   FeedReplyIcon,
@@ -16,7 +15,6 @@ interface ResearchViewProps {
   briefings: BriefingItem[];
   reminders: ReminderItem[];
   agentProfile?: AgentProfile;
-  isFetchingDigest?: boolean;
   isVoiceActive?: boolean;
   onOpenDrawer?: () => void;
   onTapAvatar?: () => void;
@@ -25,7 +23,6 @@ interface ResearchViewProps {
   onToggleReminder?: (id: string) => void;
   onSnoozeReminder?: (id: string) => void;
   onAskAboutReminder?: (item: ReminderItem) => void;
-  onFetchFreshDigest?: () => void;
 }
 
 type FeedFilter = 'all' | 'reports' | 'reminders' | 'saved';
@@ -34,7 +31,6 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
   briefings,
   reminders,
   agentProfile,
-  isFetchingDigest = false,
   isVoiceActive = false,
   onOpenDrawer,
   onTapAvatar,
@@ -43,7 +39,6 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
   onToggleReminder,
   onSnoozeReminder,
   onAskAboutReminder,
-  onFetchFreshDigest,
 }) => {
   const [filter, setFilter] = useState<FeedFilter>('all');
   const [readingBrief, setReadingBrief] = useState<BriefingItem | null>(null);
@@ -78,23 +73,6 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
         isVoiceActive={isVoiceActive}
         onOpenDrawer={onOpenDrawer}
         onTapAvatar={onTapAvatar}
-        rightSlot={
-          onFetchFreshDigest ? (
-            <button
-              type="button"
-              onClick={onFetchFreshDigest}
-              disabled={isFetchingDigest}
-              aria-label="同步最新汇报与提醒"
-              title="同步助理汇报"
-              className="flex h-10 w-10 items-center justify-center rounded-full border border-black/[0.08] bg-white text-zinc-800 shadow-xs transition-colors hover:bg-zinc-50 active:scale-95 disabled:opacity-45 dark:border-white/10 dark:bg-zinc-900 dark:text-zinc-200"
-            >
-              <ArrowsClockwise
-                weight="regular"
-                className={`h-[18px] w-[18px] ${isFetchingDigest ? 'animate-spin' : ''}`}
-              />
-            </button>
-          ) : undefined
-        }
       />
 
       {/* Minimal Monochrome Filter Strip */}
@@ -132,20 +110,9 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
       {totalVisible === 0 ? (
         <div className="muse-card flex flex-col items-center justify-center rounded-[26px] py-16 text-center px-6">
           <Feed3DIcon kind="news" size={52} />
-          {onFetchFreshDigest && filter !== 'saved' && (
-            <button
-              type="button"
-              onClick={onFetchFreshDigest}
-              disabled={isFetchingDigest}
-              className="mt-4 inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-zinc-950 px-4 text-xs font-medium text-white transition-colors hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-950"
-            >
-              <ArrowsClockwise
-                weight="regular"
-                className={`h-3.5 w-3.5 ${isFetchingDigest ? 'animate-spin' : ''}`}
-              />
-              <span>同步</span>
-            </button>
-          )}
+          <p className="mt-4 text-sm text-[var(--relay-text-muted)]">
+            {filter === 'saved' ? '暂无收藏' : filter === 'reports' ? '暂无汇报' : filter === 'reminders' ? '暂无提醒' : '暂无动态'}
+          </p>
         </div>
       ) : (
         <div className="space-y-3.5">
@@ -269,30 +236,8 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                   {brief.summary}
                 </p>
 
-                {/* Minimal Footer */}
-                <div
-                  className="mt-3.5 flex items-center justify-between gap-2 text-[11px] text-[var(--relay-text-faint)]"
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  <div className="flex min-w-0 items-center gap-1.5 truncate">
-                    <span className="truncate">{brief.source}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono-tabular">{brief.publishedAt}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono-tabular">{brief.readMinutes}m</span>
-                  </div>
-
-                  {onAskAboutBriefing && (
-                    <button
-                      type="button"
-                      onClick={() => onAskAboutBriefing(brief)}
-                      aria-label="追问助理"
-                      title="追问"
-                      className="flex h-8 w-8 items-center justify-center rounded-full border border-black/[0.07] bg-zinc-50 text-zinc-700 transition-colors hover:bg-zinc-100 active:scale-95 dark:border-white/10 dark:bg-zinc-800 dark:text-zinc-200"
-                    >
-                      <FeedReplyIcon className="h-4 w-4" />
-                    </button>
-                  )}
+                <div className="mt-3.5 font-mono-tabular text-[11px] text-[var(--relay-text-faint)]">
+                  {brief.publishedAt}
                 </div>
               </motion.article>
             ))}
