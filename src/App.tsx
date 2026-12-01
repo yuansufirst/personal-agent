@@ -19,6 +19,7 @@ import {
 } from './data/initialData';
 import type {
   AgentProfile,
+  AgentAppSyncPayload,
   BriefingItem,
   ChatAttachment,
   ChatMessage,
@@ -54,6 +55,7 @@ import {
   stripAutoInjectedHeaders,
 } from './services/dshMuxClient';
 import { DeliveryReceiptQueue } from './services/deliveryReceipts';
+import { AppSyncLedger, appSyncMessageKey } from './services/appSyncLedger';
 import { ChatView } from './components/ChatView';
 import { GoalsView } from './components/GoalsView';
 import { SpaceView } from './components/SpaceView';
@@ -379,6 +381,8 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
   const briefingsRef = useRef<BriefingItem[]>(briefings);
   const remindersRef = useRef<ReminderItem[]>(reminders);
   const goalsRef = useRef<GoalItem[]>(goals);
+  const researchItemsRef = useRef<ResearchItem[]>(researchItems);
+  const appSyncLedger = useMemo(() => new AppSyncLedger(localStorage), []);
   const healthLogRef = useRef<HealthDailyLog>(healthLog);
   const healthConfigRef = useRef<HealthConfig>(healthConfig);
   const ingestedCardIdsRef = useRef<Set<string>>(
@@ -423,6 +427,9 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
   useEffect(() => {
     goalsRef.current = goals;
   }, [goals]);
+  useEffect(() => {
+    researchItemsRef.current = researchItems;
+  }, [researchItems]);
   useEffect(() => {
     healthLogRef.current = healthLog;
   }, [healthLog]);
@@ -906,49 +913,60 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
     }
   }, [config.mode, handleRefreshSessions]);
 
-  const ingestCardsFromRemoteHistory = (hist: ChatMessage[]) => {
-    const unseenCards: InteractiveCard[] = [];
-    for (const msg of hist) {
-      if (msg.role !== 'assistant' || !msg.cards?.length) continue;
-      for (const card of msg.cards) {
-        if (card.type === 'briefing' || card.type === 'reminder' || card.type === 'goal') {
-          if (!ingestedCardIdsRef.current.has(card.data.id)) {
-            unseenCards.push(card);
-            ingestedCardIdsRef.current.add(card.data.id);
-          }
-        }
-      }
-    }
-    if (unseenCards.length === 0) return;
-    const applied = applyAgentUpdatesToAppState(
-      {
-        briefings: briefingsRef.current,
-        reminders: remindersRef.current,
-        goals: goalsRef.current,
-        healthLog: healthLogRef.current,
-      },
-      unseenCards,
-      []
-    );
+  const applyIncomingAppUpdates = (cards: InteractiveCard[], payloads: AgentAppSyncPayload[]) => {
+    const applied = applyAgentUpdatesToAppState({
+      briefings: briefingsRef.current, reminders: remindersRef.current, goals: goalsRef.current,
+      researchItems: researchItemsRef.current, healthLog: healthLogRef.current,
+      deletedBriefingKeys: appSyncLedger.deletedBriefingKeys,
+    }, cards, payloads);
+    let persisted = true;
+    applied.deletedBriefingItems.forEach(item => appSyncLedger.deleteBriefing(item));
     if (applied.changed) {
       briefingsRef.current = applied.nextBriefings;
       remindersRef.current = applied.nextReminders;
       goalsRef.current = applied.nextGoals;
+      researchItemsRef.current = applied.nextResearchItems;
       healthLogRef.current = applied.nextHealthLog;
       setBriefings(applied.nextBriefings);
       setReminders(applied.nextReminders);
       setGoals(applied.nextGoals);
+      setResearchItems(applied.nextResearchItems);
       setHealthLog(applied.nextHealthLog);
+      // Save the content before marking its message applied; a restart must not lose
+      // a completed mutation whose replay marker already reached local storage.
       try {
-        localStorage.setItem(
-          'relay_ingested_card_ids_v1',
-          JSON.stringify(Array.from(ingestedCardIdsRef.current).slice(-300))
-        );
-      } catch {
-        // ignore
-      }
+        localStorage.setItem(STORAGE_KEYS.briefings, JSON.stringify(applied.nextBriefings));
+        localStorage.setItem(STORAGE_KEYS.reminders, JSON.stringify(applied.nextReminders));
+        localStorage.setItem(STORAGE_KEYS.goals, JSON.stringify(applied.nextGoals));
+        localStorage.setItem(STORAGE_KEYS.research, JSON.stringify(applied.nextResearchItems));
+        localStorage.setItem(STORAGE_KEYS.healthLog, JSON.stringify(applied.nextHealthLog));
+      } catch { persisted = false; }
+      applied.deletedReminderIds.forEach(id => void cancelLocalDeviceNotification(id));
+      if (selectedBriefing && !applied.nextBriefings.some(item => item.id === selectedBriefing.id)) setSelectedBriefing(null);
       const msg = formatSyncToast(applied.summary);
       if (msg) showToast(msg);
+    }
+    if (persisted) {
+      cards.forEach(card => {
+        if (card.type === 'briefing' || card.type === 'reminder' || card.type === 'goal') ingestedCardIdsRef.current.add(card.data.id);
+      });
+      try {
+        localStorage.setItem('relay_ingested_card_ids_v1', JSON.stringify([...ingestedCardIdsRef.current].slice(-300)));
+      } catch { /* Keep in-memory replay protection. */ }
+    }
+    return { ...applied, persisted };
+  };
+
+  const ingestCardsFromRemoteHistory = (hist: ChatMessage[], remoteSessionId: string) => {
+    for (const message of hist) {
+      if (message.role !== 'assistant' || message.streaming) continue;
+      const cards = (message.cards || []).filter(card =>
+        (card.type === 'briefing' || card.type === 'reminder' || card.type === 'goal') && !ingestedCardIdsRef.current.has(card.data.id));
+      const key = appSyncMessageKey(config.serverUrl, remoteSessionId, message);
+      const payloads = appSyncLedger.processed.has(key) ? [] : message.syncPayloads || [];
+      if (!cards.length && !payloads.length) continue;
+      const applied = applyIncomingAppUpdates(cards, payloads);
+      if (payloads.length && applied.persisted) appSyncLedger.markApplied(key);
     }
   };
 
@@ -978,7 +996,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
       setIsLoadingHistory(true);
       try {
         const hist = await loadDshSessionHistory(config, target.remoteSessionId);
-        ingestCardsFromRemoteHistory(hist);
+        ingestCardsFromRemoteHistory(hist, target.remoteSessionId);
         setSessions((prev) =>
           prev.map((s) =>
             s.id === target.id
@@ -1026,7 +1044,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
         return;
       }
 
-      ingestCardsFromRemoteHistory(hist);
+      ingestCardsFromRemoteHistory(hist, targetRemoteId);
 
       setSessions((prev) =>
         prev.map((s) => {
@@ -1256,7 +1274,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
       setIsLoadingHistory(true);
       try {
         const hist = await loadDshSessionHistory(config, clean);
-        ingestCardsFromRemoteHistory(hist);
+        ingestCardsFromRemoteHistory(hist, clean);
         setSessions((prev) =>
           prev.map((s) =>
             s.id === created.id
@@ -1335,6 +1353,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
 
     const currentSessionId = activeSession.id;
     const currentRemoteId = activeSession.remoteSessionId;
+    let resolvedRemoteSessionId = currentRemoteId || currentSessionId;
 
     const userMsg: ChatMessage = {
       id: `user-${Date.now()}`,
@@ -1393,6 +1412,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
           deviceContextConfig.autoSyncAppState !== false
             ? buildAppStateContextHeader({
                 goals: goalsRef.current,
+                researchItems: researchItemsRef.current,
                 reminders: remindersRef.current,
                 briefings: briefingsRef.current,
                 healthLog: healthLogRef.current,
@@ -1433,6 +1453,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
                     toolSteps: chunk.toolSteps ?? m.toolSteps,
                     elapsedMs: chunk.elapsedMs ?? m.elapsedMs,
                     cards: visibleCards ?? m.cards,
+                    syncPayloads: chunk.done ? chunk.syncPayloads : chunk.syncPayloads ?? m.syncPayloads,
                     attachments: chunk.attachments ?? m.attachments,
                     streaming: !chunk.done,
                   }
@@ -1466,43 +1487,15 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
               (chunk.syncPayloads && chunk.syncPayloads.length > 0))
           ) {
             appliedTurnSync = true;
-            const applied = applyAgentUpdatesToAppState(
-              {
-                briefings: briefingsRef.current,
-                reminders: remindersRef.current,
-                goals: goalsRef.current,
-                healthLog: healthLogRef.current,
-              },
-              chunk.cards ?? [],
-              chunk.syncPayloads ?? []
-            );
+            const syncMessage: ChatMessage = {
+              id: assistantId, role: 'assistant', content: chunk.text, timestamp: nowTimeString(),
+              turnId: chunk.turnId, seq: chunk.replyReceipt?.messageSeq, syncPayloads: chunk.syncPayloads,
+            };
+            const key = appSyncMessageKey(config.serverUrl, chunk.replyReceipt?.sessionId || resolvedRemoteSessionId, syncMessage, config.mode !== 'dsh-bridge');
+            const payloads = appSyncLedger.processed.has(key) ? [] : chunk.syncPayloads || [];
+            const applied = applyIncomingAppUpdates(chunk.cards || [], payloads);
+            if (payloads.length && applied.persisted) appSyncLedger.markApplied(key);
             if (applied.changed) {
-              briefingsRef.current = applied.nextBriefings;
-              remindersRef.current = applied.nextReminders;
-              goalsRef.current = applied.nextGoals;
-              healthLogRef.current = applied.nextHealthLog;
-              setBriefings(applied.nextBriefings);
-              setReminders(applied.nextReminders);
-              setGoals(applied.nextGoals);
-              setHealthLog(applied.nextHealthLog);
-              // Cancel Android notifications for any reminders deleted/completed/expired by the cloud agent
-              applied.deletedReminderIds.forEach((id) => {
-                void cancelLocalDeviceNotification(id);
-              });
-              // Record ingested card IDs so remote history reloads won't resurrect deleted items
-              (chunk.cards ?? []).forEach((c) => {
-                if (c.type === 'briefing' || c.type === 'reminder' || c.type === 'goal') {
-                  ingestedCardIdsRef.current.add(c.data.id);
-                }
-              });
-              try {
-                localStorage.setItem(
-                  'relay_ingested_card_ids_v1',
-                  JSON.stringify(Array.from(ingestedCardIdsRef.current).slice(-300))
-                );
-              } catch {
-                // ignore
-              }
               const msg = formatSyncToast(applied.summary);
               if (msg) {
                 showToast(msg);
@@ -1539,6 +1532,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
           sessionIdOverride: currentRemoteId || '',
           onStopReady: (stop) => { turnControl.stop = stop; },
           onSessionResolved: (resolvedRemoteId) => {
+            resolvedRemoteSessionId = resolvedRemoteId;
             setSessions((prev) =>
               prev.map((s) =>
                 s.id === currentSessionId
@@ -1847,26 +1841,27 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
       id: `res-${Date.now()}`,
       updatedAt: nowTimeString(),
     };
-    setResearchItems((prev) => [created, ...prev]);
+    researchItemsRef.current = [created, ...researchItemsRef.current];
+    setResearchItems(researchItemsRef.current);
   };
 
   const handleUpdateResearchItem = (id: string, patch: Partial<ResearchItem>) => {
-    setResearchItems((prev) =>
-      prev.map((it) => (it.id === id ? { ...it, ...patch, updatedAt: nowTimeString() } : it))
-    );
+    researchItemsRef.current = researchItemsRef.current.map(it => it.id === id ? { ...it, ...patch, updatedAt: nowTimeString() } : it);
+    setResearchItems(researchItemsRef.current);
   };
 
   const handleDeleteResearchItem = (id: string) => {
-    setResearchItems((prev) => prev.filter((it) => it.id !== id));
+    researchItemsRef.current = researchItemsRef.current.filter(it => it.id !== id);
+    setResearchItems(researchItemsRef.current);
     showToast('已删除科研条目');
   };
 
   const handleAskAboutResearchItem = (item: ResearchItem) => {
     const lines = [
-      `关于我的科研条目「${item.title}」（${item.category} · 进度 ${item.progress}%）：`,
+      `关于我的科研条目「${item.title}」（id: ${item.id}，${item.category} · 进度 ${item.progress}%）：`,
       item.venueOrSource ? `来源/仓库：${item.venueOrSource}` : '',
       item.notes ? `当前笔记：${item.notes}` : '',
-      '请帮我梳理下一步实验或文献研读建议，并给出关键关注点。',
+      '请帮我梳理下一步实验或文献研读建议，并用 relay-sync 的 updateResearch 按上述 id、用 appendNotes 将有用的补充追加到科研笔记，保留原笔记。',
     ].filter(Boolean);
     setActiveTab('chat');
     void handleSendMessage(lines.join('\n'));
@@ -1906,7 +1901,26 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
   };
 
   // Briefings handlers
+  const handleDeleteBriefing = (item: BriefingItem) => {
+    appSyncLedger.deleteBriefing(item);
+    briefingsRef.current = briefingsRef.current.filter(brief => brief.id !== item.id);
+    setBriefings(briefingsRef.current);
+    localStorage.setItem(STORAGE_KEYS.briefings, JSON.stringify(briefingsRef.current));
+    if (selectedBriefing?.id === item.id) setSelectedBriefing(null);
+  };
+
+  const handleRestoreBriefing = (item: BriefingItem) => {
+    appSyncLedger.restoreBriefing(item);
+    if (briefingsRef.current.some(brief => brief.id === item.id)) return;
+    briefingsRef.current = [item, ...briefingsRef.current];
+    setBriefings(briefingsRef.current);
+    localStorage.setItem(STORAGE_KEYS.briefings, JSON.stringify(briefingsRef.current));
+    showToast('已恢复简报');
+  };
+
   const handleToggleSaveBriefing = (item: BriefingItem) => {
+    // Explicitly saving a historical chat card is an intentional restore.
+    if (!briefingsRef.current.some(brief => brief.id === item.id)) appSyncLedger.restoreBriefing(item);
     const nextSaved = !item.saved;
     setBriefings((prev) => {
       const exists = prev.some((b) => b.id === item.id);
@@ -2654,6 +2668,8 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
         >
           <ResearchView
             briefings={briefings}
+            onDeleteBriefing={handleDeleteBriefing}
+            onRestoreBriefing={handleRestoreBriefing}
             reminders={reminders}
             agentProfile={agentProfile}
             isVoiceActive={isInPlaceVoiceActive}

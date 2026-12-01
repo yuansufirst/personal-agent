@@ -16,6 +16,7 @@
     "test:stop": "tsx --test tests/dshStop.test.ts",
     "test:receipts": "tsx --test tests/deliveryReceipts.test.ts",
     "test:studio": "tsx --test tests/studioModel.test.ts",
+    "test:sync": "tsx --test tests/appSync.test.ts",
     "cap:sync": "CAPACITOR_BUILD=1 VITE_BASE=/ vite build && npx cap sync android"
   },
   "dependencies": {

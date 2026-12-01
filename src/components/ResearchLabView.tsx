@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
-import { ExternalLink, X } from 'lucide-react';
+import { ExternalLink, Pencil, X } from 'lucide-react';
 import type { AgentProfile, ResearchItem } from '../types/relay';
 import { MuseAvatarHeader } from './MuseAvatarHeader';
 import {
@@ -55,6 +55,7 @@ export const ResearchLabView: React.FC<ResearchLabViewProps> = ({
 }) => {
   const [filter, setFilter] = useState<CategoryFilter>('all');
   const [showAddSheet, setShowAddSheet] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
   // Composer draft
@@ -64,6 +65,20 @@ export const ResearchLabView: React.FC<ResearchLabViewProps> = ({
   const [venueOrSource, setVenueOrSource] = useState('');
   const [url, setUrl] = useState('');
   const [notes, setNotes] = useState('');
+  const [progress, setProgress] = useState(0);
+
+  const openComposer = (item?: ResearchItem) => {
+    setEditingId(item?.id || null);
+    setTitle(item?.title || '');
+    setCategory(item?.category || 'paper');
+    setStatus(item?.status || 'reading');
+    setVenueOrSource(item?.venueOrSource || '');
+    setUrl(item?.url || '');
+    setNotes(item?.notes || '');
+    setProgress(item?.progress || 0);
+    setSelectedId(null);
+    setShowAddSheet(true);
+  };
 
   const counts = useMemo(
     () => ({
@@ -89,21 +104,23 @@ export const ResearchLabView: React.FC<ResearchLabViewProps> = ({
     e.preventDefault();
     const cleanTitle = title.trim();
     if (!cleanTitle) return;
-    onAddItem({
+    const content = {
       title: cleanTitle,
       category,
       status,
-      progress: status === 'archived' ? 100 : 15,
-      venueOrSource: venueOrSource.trim() || undefined,
-      url: url.trim() || undefined,
+      progress: status === 'archived' ? 100 : Math.min(100, Math.max(0, progress)),
+      venueOrSource: venueOrSource.trim(),
+      url: url.trim(),
       notes: notes.trim(),
-    });
+    };
+    if (editingId) onUpdateItem(editingId, content);
+    else onAddItem(content);
     setTitle('');
     setVenueOrSource('');
     setUrl('');
     setNotes('');
     setShowAddSheet(false);
-    onShowToast('已添加到科研工作台');
+    onShowToast(editingId ? '已保存科研修改' : '已添加到科研工作台');
   };
 
   const handleStepProgress = (item: ResearchItem) => {
@@ -131,7 +148,7 @@ export const ResearchLabView: React.FC<ResearchLabViewProps> = ({
         rightSlot={
           <button
             type="button"
-            onClick={() => setShowAddSheet(true)}
+            onClick={() => openComposer()}
             aria-label="添加科研条目"
             className="flex h-10 w-10 items-center justify-center rounded-full border border-black/[0.08] bg-white text-zinc-900 shadow-xs transition-colors hover:bg-zinc-50 active:scale-95 dark:border-white/10 dark:bg-zinc-900 dark:text-zinc-100"
           >
@@ -222,7 +239,7 @@ export const ResearchLabView: React.FC<ResearchLabViewProps> = ({
       {/* Quick Add Card */}
       <button
         type="button"
-        onClick={() => setShowAddSheet(true)}
+        onClick={() => openComposer()}
         className="muse-card flex w-full items-center justify-between rounded-[24px] px-5 py-4 text-left transition-transform active:scale-[0.99]"
       >
         <div className="flex items-center gap-3">
@@ -308,10 +325,10 @@ export const ResearchLabView: React.FC<ResearchLabViewProps> = ({
                   exit={{ y: 20, opacity: 0 }}
                   onClick={(e) => e.stopPropagation()}
                   onSubmit={handleCreate}
-                  className="mac-card w-full max-w-md rounded-[28px] p-5 text-[var(--relay-text)] space-y-3.5"
+                  className="mac-card max-h-[86dvh] w-full max-w-md overflow-y-auto rounded-[28px] p-5 text-[var(--relay-text)] space-y-3.5"
                 >
                   <div className="flex items-center justify-between border-b border-black/[0.06] pb-3 dark:border-white/10">
-                    <span className="text-sm font-semibold">添加科研条目</span>
+                    <span className="text-sm font-semibold">{editingId ? '编辑科研条目' : '添加科研条目'}</span>
                     <button
                       type="button"
                       onClick={() => setShowAddSheet(false)}
@@ -325,6 +342,7 @@ export const ResearchLabView: React.FC<ResearchLabViewProps> = ({
                   <input
                     type="text"
                     autoFocus
+                    aria-label="科研标题"
                     value={title}
                     onChange={(e) => setTitle(e.target.value)}
                     placeholder="论文标题 / 实验主题 / 研究想法"
@@ -358,6 +376,7 @@ export const ResearchLabView: React.FC<ResearchLabViewProps> = ({
                   <input
                     type="text"
                     value={venueOrSource}
+                    aria-label="科研来源"
                     onChange={(e) => setVenueOrSource(e.target.value)}
                     placeholder="来源 / 会议 / 实验编号（可选）"
                     className="min-h-[42px] w-full rounded-2xl border border-black/[0.09] bg-zinc-50 px-3.5 text-xs text-[var(--relay-text)] placeholder:text-[var(--relay-text-faint)] focus:border-zinc-900 focus:bg-white focus:outline-none dark:border-white/12 dark:bg-zinc-900"
@@ -366,6 +385,7 @@ export const ResearchLabView: React.FC<ResearchLabViewProps> = ({
                   <input
                     type="url"
                     value={url}
+                    aria-label="科研链接"
                     onChange={(e) => setUrl(e.target.value)}
                     placeholder="arXiv / 仓库链接（可选）"
                     className="min-h-[42px] w-full rounded-2xl border border-black/[0.09] bg-zinc-50 px-3.5 text-xs text-[var(--relay-text)] placeholder:text-[var(--relay-text-faint)] focus:border-zinc-900 focus:bg-white focus:outline-none dark:border-white/12 dark:bg-zinc-900"
@@ -374,10 +394,18 @@ export const ResearchLabView: React.FC<ResearchLabViewProps> = ({
                   <textarea
                     rows={3}
                     value={notes}
+                    aria-label="科研笔记"
                     onChange={(e) => setNotes(e.target.value)}
                     placeholder="关键结论、指标或待验证假设"
                     className="w-full rounded-2xl border border-black/[0.09] bg-zinc-50 px-3.5 py-2.5 text-xs text-[var(--relay-text)] placeholder:text-[var(--relay-text-faint)] focus:border-zinc-900 focus:bg-white focus:outline-none dark:border-white/12 dark:bg-zinc-900"
                   />
+
+                  <label className="flex items-center gap-3 text-xs text-[var(--relay-text-muted)]">
+                    <span className="shrink-0">进度 %</span>
+                    <input aria-label="科研进度" type="number" min="0" max="100" value={progress}
+                      onChange={event => setProgress(Number(event.target.value))}
+                      className="min-h-[40px] min-w-0 flex-1 rounded-xl border border-black/[0.09] bg-zinc-50 px-3 dark:border-white/12 dark:bg-zinc-900" />
+                  </label>
 
                   <button
                     type="submit"
@@ -410,7 +438,7 @@ export const ResearchLabView: React.FC<ResearchLabViewProps> = ({
                   animate={{ y: 0, opacity: 1 }}
                   exit={{ y: 20, opacity: 0 }}
                   onClick={(e) => e.stopPropagation()}
-                  className="mac-card w-full max-w-md rounded-[28px] p-5 text-[var(--relay-text)] space-y-4"
+                  className="mac-card max-h-[86dvh] w-full max-w-md overflow-y-auto rounded-[28px] p-5 text-[var(--relay-text)] space-y-4"
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
@@ -487,6 +515,10 @@ export const ResearchLabView: React.FC<ResearchLabViewProps> = ({
                   )}
 
                   <div className="flex items-center gap-2 border-t border-black/[0.06] pt-3 dark:border-white/10">
+                    <button type="button" onClick={() => openComposer(selectedItem)}
+                      className="inline-flex h-10 items-center justify-center gap-1.5 rounded-full border border-black/[0.08] px-3 text-xs font-medium hover:bg-zinc-50 dark:border-white/10 dark:hover:bg-zinc-800">
+                      <Pencil className="h-3.5 w-3.5" />编辑
+                    </button>
                     <button
                       type="button"
                       onClick={() => {

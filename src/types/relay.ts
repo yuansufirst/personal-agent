@@ -152,6 +152,29 @@ export interface GoalItem {
 }
 
 export interface AgentAppSyncPayload {
+  addResearch?: Array<{
+    id?: string;
+    title: string;
+    category?: ResearchItem['category'];
+    status?: ResearchItem['status'];
+    progress?: number;
+    notes?: string;
+    venueOrSource?: string;
+    url?: string;
+  }>;
+  updateResearch?: Array<{
+    id?: string;
+    matchTitle?: string;
+    title?: string;
+    category?: ResearchItem['category'];
+    status?: ResearchItem['status'];
+    progress?: number;
+    notes?: string;
+    appendNotes?: string;
+    venueOrSource?: string;
+    url?: string;
+  }>;
+  deleteResearchIds?: string[];
   addReminders?: Array<{
     id?: string;
     title: string;
@@ -368,6 +391,7 @@ export interface ChatMessage {
   replyReceipt?: ReplyReceiptTarget;
   attachments?: ChatAttachment[];
   cards?: InteractiveCard[];
+  syncPayloads?: AgentAppSyncPayload[];
   thinking?: string;
   toolSteps?: AgentToolStep[];
   elapsedMs?: number;

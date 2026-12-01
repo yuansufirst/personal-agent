@@ -1,7 +1,7 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
-import { Check, ExternalLink, X } from 'lucide-react';
+import { Check, ExternalLink, Trash2, Undo2, X } from 'lucide-react';
 import type { AgentProfile, BriefingItem, ReminderItem } from '../types/relay';
 import { MuseAvatarHeader } from './MuseAvatarHeader';
 import { Feed3DIcon } from './Feed3DIcons';
@@ -13,6 +13,8 @@ import {
 
 interface ResearchViewProps {
   briefings: BriefingItem[];
+  onDeleteBriefing: (item: BriefingItem) => void;
+  onRestoreBriefing: (item: BriefingItem) => void;
   reminders: ReminderItem[];
   agentProfile?: AgentProfile;
   isVoiceActive?: boolean;
@@ -29,6 +31,8 @@ type FeedFilter = 'all' | 'reports' | 'reminders' | 'saved';
 
 export const ResearchView: React.FC<ResearchViewProps> = ({
   briefings,
+  onDeleteBriefing,
+  onRestoreBriefing,
   reminders,
   agentProfile,
   isVoiceActive = false,
@@ -42,6 +46,15 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
 }) => {
   const [filter, setFilter] = useState<FeedFilter>('all');
   const [readingBrief, setReadingBrief] = useState<BriefingItem | null>(null);
+  const [lastDeleted, setLastDeleted] = useState<BriefingItem | null>(null);
+  useEffect(() => {
+    setReadingBrief(current => current && !briefings.some(item => item.id === current.id) ? null : current);
+  }, [briefings]);
+  const deleteBrief = (item: BriefingItem) => {
+    onDeleteBriefing(item);
+    if (readingBrief?.id === item.id) setReadingBrief(null);
+    setLastDeleted(item);
+  };
 
   const activeReminders = useMemo(
     () => reminders.filter((r) => !r.completed),
@@ -105,6 +118,16 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
           );
         })}
       </div>
+
+      {lastDeleted && (
+        <div role="status" className="flex items-center justify-between gap-3 rounded-2xl border border-black/[0.06] bg-white px-3.5 py-2 text-xs dark:border-white/10 dark:bg-zinc-900">
+          <span className="min-w-0 truncate text-[var(--relay-text-muted)]">已删除「{lastDeleted.title}」</span>
+          <button type="button" onClick={() => { onRestoreBriefing(lastDeleted); setLastDeleted(null); }}
+            className="inline-flex min-h-9 shrink-0 items-center gap-1.5 px-2 text-[#1B6EF3]">
+            <Undo2 className="h-3.5 w-3.5" />撤销删除
+          </button>
+        </div>
+      )}
 
       {/* Feed Cards with Matte-Clay 3D Icons (Title -> Hairline Divider -> Contents) */}
       {totalVisible === 0 ? (
@@ -214,19 +237,25 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                     </h2>
                   </div>
 
-                  {onToggleSaveBriefing && (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onToggleSaveBriefing(brief);
-                      }}
-                      aria-label={brief.saved ? '取消收藏' : '收藏'}
-                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                    >
-                      <FeedBookmarkIcon className="h-[17px] w-[17px]" active={brief.saved} />
+                  <div className="flex shrink-0 items-center gap-1" onClick={event => event.stopPropagation()}>
+                    {onToggleSaveBriefing && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleSaveBriefing(brief);
+                        }}
+                        aria-label={brief.saved ? '取消收藏' : '收藏'}
+                        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                      >
+                        <FeedBookmarkIcon className="h-[17px] w-[17px]" active={brief.saved} />
+                      </button>
+                    )}
+                    <button type="button" onClick={() => deleteBrief(brief)} aria-label={`删除简报：${brief.title}`}
+                      className="flex h-9 w-9 items-center justify-center rounded-full text-zinc-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-500/15">
+                      <Trash2 className="h-4 w-4" />
                     </button>
-                  )}
+                  </div>
                 </div>
 
                 <div className="my-3 border-t border-black/[0.06] dark:border-white/10" />
@@ -269,6 +298,10 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                       {readingBrief.source} · {readingBrief.publishedAt}
                     </span>
                     <div className="flex items-center gap-1">
+                      <button type="button" onClick={() => deleteBrief(readingBrief)} aria-label="删除这篇简报"
+                        className="flex h-9 w-9 items-center justify-center rounded-full text-zinc-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-500/15">
+                        <Trash2 className="h-4 w-4" />
+                      </button>
                       {onToggleSaveBriefing && (
                         <button
                           type="button"

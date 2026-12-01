@@ -7,8 +7,10 @@ import type {
   HealthDailyLog,
   InteractiveCard,
   ReminderItem,
+  ResearchItem,
 } from '../types/relay';
 import { parseScheduleTiming, pruneExpiredSchedules } from './scheduleCalendar';
+import { briefingDeletionKeys } from './appSyncLedger';
 
 const VALID_GOAL_CATEGORIES = new Set<GoalCategory>([
   'health',
@@ -147,6 +149,7 @@ export interface AppStateSnapshotInput {
   goals: GoalItem[];
   reminders: ReminderItem[];
   briefings: BriefingItem[];
+  researchItems?: ResearchItem[];
   healthLog: HealthDailyLog;
   healthConfig: HealthConfig;
 }
@@ -157,7 +160,7 @@ export interface AppStateSnapshotInput {
  * Feed items, and completion states without requiring manual user action.
  */
 export function buildAppStateContextHeader(input: AppStateSnapshotInput): string {
-  const { goals, briefings, healthLog, healthConfig } = input;
+  const { goals, briefings, healthLog, healthConfig, researchItems = [] } = input;
   const activeReminders = pruneExpiredSchedules(input.reminders).items;
 
   const pendingReminders = activeReminders.filter((r) => !r.completed);
@@ -222,19 +225,30 @@ export function buildAppStateContextHeader(input: AppStateSnapshotInput): string
     );
   }
 
+  lines.push(`科研工作台 Research(${researchItems.length}): ` + (researchItems.length
+    ? researchItems.slice(0, 20).map(item => JSON.stringify({ id: item.id, title: item.title,
+      category: item.category, status: item.status, progress: item.progress,
+      notes: item.notes.slice(0, 3000), notesTruncated: item.notes.length > 3000, venueOrSource: item.venueOrSource, url: item.url })).join(' | ')
+    : '无'));
+  lines.push('科研写入规则: 用户提出或补充需要保留的科研想法、实验方案、论文笔记时，写入 Research：addResearch（category: idea | experiment | paper），修改已有条目用 updateResearch（优先 id，或 matchTitle 精确标题），删除用 deleteResearchIds（精确 id 或标题）。新增时 notes 写入实际内容；补充已有笔记用 appendNotes，不覆盖原文。只有明确重写完整笔记时才用 notes；notesTruncated=true 表示这里只展示了部分原文，不能用摘要覆盖完整笔记。科研条目与 Goals 目标、Feeds 文献简报分别维护，不能仅在聊天中声称已保存。普通问答不必创建条目。');
+  lines.push('科研同步示例: ```relay-sync {"addResearch":[{"title":"待验证的科研想法","category":"idea","notes":"研究问题、假设和验证方法"}],"updateResearch":[{"id":"已有条目id","appendNotes":"新增对照实验的设计和下一步验证方法","progress":25}],"deleteResearchIds":[]} ```');
+
   // Today's health snapshot
   lines.push(
     `今日健康(${healthLog.dateKey}): 睡眠 ${healthLog.sleepHours.toFixed(1)}/${healthConfig.sleepGoalHours}h, 步数 ${healthLog.steps}/${healthConfig.stepsGoal}, 饮水 ${healthLog.waterCups}/${healthConfig.waterGoalCups}杯, 运动 ${healthLog.exerciseMinutes}m`
   );
 
   lines.push(
-    '写入与删改指令: 如需自动向 App 新增/修改/删除提醒或日程、目标、论文简报，请在回复末尾附带 ```relay-sync JSON 块（支持 addReminders / updateReminders / deleteReminderIds / completeReminderIds / addGoals / updateGoals / deleteGoalIds / completeMilestoneMatches / addBriefings / deleteBriefingIds / updateHealth）。新增或修改目标时请自动归类并设置 category（取值 health | productivity | interest | finance | others）。日程请尽量附带标准 ISO startTime/endTime，日历时间一过前端会自动移除，新增提醒会自动安排手机通知栏提醒。'
+    '写入与删改指令: 如需自动向 App 新增/修改/删除提醒或日程、目标、科研条目、论文简报，请在回复末尾附带 ```relay-sync JSON 块（支持 addResearch / updateResearch / deleteResearchIds / addReminders / updateReminders / deleteReminderIds / completeReminderIds / addGoals / updateGoals / deleteGoalIds / completeMilestoneMatches / addBriefings / deleteBriefingIds / updateHealth）。新增或修改目标时请自动归类并设置 category（取值 health | productivity | interest | finance | others）。日程请尽量附带标准 ISO startTime/endTime，日历时间一过前端会自动移除，新增提醒会自动安排手机通知栏提醒。'
   );
 
   return `${lines.join('\n')}\n---\n`;
 }
 
 export interface AppliedSyncSummary {
+  addedResearch: number;
+  updatedResearch: number;
+  deletedResearch: number;
   addedBriefings: number;
   deletedBriefings: number;
   addedReminders: number;
@@ -251,6 +265,8 @@ export interface AppSyncApplyResult {
   nextBriefings: BriefingItem[];
   nextReminders: ReminderItem[];
   nextGoals: GoalItem[];
+  nextResearchItems: ResearchItem[];
+  deletedBriefingItems: BriefingItem[];
   nextHealthLog: HealthDailyLog;
   addedReminderItems: ReminderItem[];
   updatedReminderItems: ReminderItem[];
@@ -268,6 +284,8 @@ export function applyAgentUpdatesToAppState(
     briefings: BriefingItem[];
     reminders: ReminderItem[];
     goals: GoalItem[];
+    researchItems?: ResearchItem[];
+    deletedBriefingKeys?: ReadonlySet<string>;
     healthLog: HealthDailyLog;
   },
   cards: InteractiveCard[] = [],
@@ -277,6 +295,8 @@ export function applyAgentUpdatesToAppState(
   let nextBriefings = [...current.briefings];
   let nextReminders = [...current.reminders];
   let nextGoals = [...current.goals];
+  let nextResearchItems = [...(current.researchItems || [])];
+  const deletedBriefingItems: BriefingItem[] = [];
   let nextHealthLog = { ...current.healthLog };
 
   const addedReminderItems: ReminderItem[] = [];
@@ -284,6 +304,7 @@ export function applyAgentUpdatesToAppState(
   const deletedReminderIds: string[] = [];
 
   const summary: AppliedSyncSummary = {
+    addedResearch: 0, updatedResearch: 0, deletedResearch: 0,
     addedBriefings: 0,
     deletedBriefings: 0,
     addedReminders: 0,
@@ -297,6 +318,7 @@ export function applyAgentUpdatesToAppState(
   };
 
   const upsertBriefing = (item: BriefingItem) => {
+    if (briefingDeletionKeys(item).some(key => current.deletedBriefingKeys?.has(key))) return;
     const key = normTitle(item.title);
     if (!key) return;
     const exists = nextBriefings.some((b) => b.id === item.id || normTitle(b.title) === key);
@@ -406,6 +428,61 @@ export function applyAgentUpdatesToAppState(
 
   // 2. Auto-ingest explicit ```relay-sync payloads
   for (const payload of syncPayloads) {
+    if (!payload || typeof payload !== 'object') continue;
+    const researchPatch = (raw: Record<string, unknown>): Partial<ResearchItem> => {
+      const patch: Partial<ResearchItem> = {};
+      if (typeof raw.title === 'string' && raw.title.trim()) patch.title = raw.title.trim();
+      if (['paper', 'experiment', 'idea'].includes(String(raw.category))) patch.category = raw.category as ResearchItem['category'];
+      if (['reading', 'running', 'writing', 'archived'].includes(String(raw.status))) patch.status = raw.status as ResearchItem['status'];
+      if (typeof raw.progress === 'number' && Number.isFinite(raw.progress)) patch.progress = Math.max(0, Math.min(100, Math.round(raw.progress)));
+      for (const key of ['notes', 'venueOrSource', 'url'] as const) if (typeof raw[key] === 'string') patch[key] = raw[key].trim();
+      return patch;
+    };
+    const researchIndex = (raw: { id?: string; matchTitle?: string }) => {
+      if (typeof raw.id === 'string' && raw.id.trim()) return nextResearchItems.findIndex(item => item.id === raw.id!.trim());
+      if (typeof raw.matchTitle === 'string' && raw.matchTitle.trim()) return nextResearchItems.findIndex(item => normTitle(item.title) === normTitle(raw.matchTitle!));
+      return -1;
+    };
+    const updateResearch = (index: number, patch: Partial<ResearchItem>) => {
+      if (index < 0) return;
+      const existing = nextResearchItems[index];
+      if (!Object.entries(patch).some(([key, value]) => existing[key as keyof ResearchItem] !== value)) return;
+      nextResearchItems[index] = { ...existing, ...patch, updatedAt: nowHHMM() };
+      summary.updatedResearch++;
+    };
+    if (Array.isArray(payload.addResearch)) for (const raw of payload.addResearch) {
+      if (!raw || typeof raw.title !== 'string' || !raw.title.trim()) continue;
+      const patch = researchPatch(raw);
+      let index = researchIndex(raw);
+      if (index < 0) index = researchIndex({ matchTitle: raw.title });
+      if (index >= 0) updateResearch(index, patch);
+      else {
+        const category = patch.category || 'idea';
+        nextResearchItems.unshift({ id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim()
+          : `res-ag-${globalThis.crypto?.randomUUID?.() || `${nowMs.toString(36)}-${Math.random().toString(36).slice(2)}`}`,
+          title: raw.title.trim(), category, status: patch.status || (category === 'paper' ? 'reading' : 'running'),
+          progress: patch.progress ?? 0, notes: patch.notes || '', venueOrSource: patch.venueOrSource, url: patch.url, updatedAt: nowHHMM() });
+        summary.addedResearch++;
+      }
+    }
+    if (Array.isArray(payload.updateResearch)) for (const raw of payload.updateResearch) {
+      if (raw && typeof raw === 'object') {
+        const index = researchIndex(raw);
+        const patch = researchPatch(raw);
+        if (index >= 0 && typeof raw.appendNotes === 'string' && raw.appendNotes.trim()) {
+          const base = patch.notes ?? nextResearchItems[index].notes;
+          const added = raw.appendNotes.trim();
+          patch.notes = base.includes(added) ? base : [base, added].filter(Boolean).join('\n\n');
+        }
+        updateResearch(index, patch);
+      }
+    }
+    if (Array.isArray(payload.deleteResearchIds)) {
+      const targets = new Set(payload.deleteResearchIds.filter(value => typeof value === 'string' && value.trim()).map(normTitle));
+      const before = nextResearchItems.length;
+      nextResearchItems = nextResearchItems.filter(item => !targets.has(normTitle(item.id)) && !targets.has(normTitle(item.title)));
+      summary.deletedResearch += before - nextResearchItems.length;
+    }
     if (Array.isArray(payload.addBriefings)) {
       payload.addBriefings.forEach((b, idx) => {
         if (!b || typeof b.title !== 'string' || !b.title.trim()) return;
@@ -430,6 +507,7 @@ export function applyAgentUpdatesToAppState(
     if (Array.isArray(payload.deleteBriefingIds) && payload.deleteBriefingIds.length > 0) {
       const targets = payload.deleteBriefingIds.map(String);
       const before = nextBriefings.length;
+      deletedBriefingItems.push(...nextBriefings.filter(b => matchesIdentifierOrTitle(b.id, b.title, targets)));
       nextBriefings = nextBriefings.filter(
         (b) => !matchesIdentifierOrTitle(b.id, b.title, targets)
       );
@@ -724,6 +802,7 @@ export function applyAgentUpdatesToAppState(
   }
 
   const changed =
+    summary.addedResearch > 0 || summary.updatedResearch > 0 || summary.deletedResearch > 0 ||
     summary.addedBriefings > 0 ||
     summary.deletedBriefings > 0 ||
     summary.addedReminders > 0 ||
@@ -740,6 +819,8 @@ export function applyAgentUpdatesToAppState(
     nextBriefings,
     nextReminders,
     nextGoals,
+    nextResearchItems,
+    deletedBriefingItems,
     nextHealthLog,
     addedReminderItems,
     updatedReminderItems,
@@ -751,6 +832,9 @@ export function applyAgentUpdatesToAppState(
 
 export function formatSyncToast(summary: AppliedSyncSummary): string {
   const parts: string[] = [];
+  if (summary.addedResearch > 0) parts.push(`新增 ${summary.addedResearch} 条科研记录`);
+  if (summary.updatedResearch > 0) parts.push(`修改 ${summary.updatedResearch} 条科研记录`);
+  if (summary.deletedResearch > 0) parts.push(`删除 ${summary.deletedResearch} 条科研记录`);
   if (summary.addedBriefings > 0) parts.push(`新增 ${summary.addedBriefings} 条汇报`);
   if (summary.deletedBriefings > 0) parts.push(`删除 ${summary.deletedBriefings} 条汇报`);
   if (summary.addedReminders > 0) parts.push(`新增 ${summary.addedReminders} 条提醒`);

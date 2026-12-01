@@ -476,14 +476,14 @@ export async function streamAgentReply(
       }
 
       const { cleanText, cards, syncPayloads } = extractRelayCards(rawFull);
-      onChunk({ text: cleanText || '（已完成执行）', cards, syncPayloads, done: true });
+      onChunk({ text: cleanText || (syncPayloads.length ? '已同步到 App' : '（已完成执行）'), cards, syncPayloads, done: true });
       return;
     }
 
     const data = await res.json();
     const rawContent = data.choices?.[0]?.message?.content || JSON.stringify(data);
     const { cleanText, cards, syncPayloads } = extractRelayCards(rawContent);
-    onChunk({ text: cleanText, cards, syncPayloads, done: true });
+    onChunk({ text: cleanText || (syncPayloads.length ? '已同步到 App' : ''), cards, syncPayloads, done: true });
     return;
   }
 

@@ -11,10 +11,17 @@ import { parseScheduleTiming } from './scheduleCalendar';
  * to output structured ```relay-card and ```relay-sync blocks that Relay renders & applies automatically.
  */
 export const RELAY_CARDS_PROTOCOL_PROMPT = `请将以下「Relay 移动端卡片与自动同步协议」记住并写入长期偏好：
-1) 每次我发消息时，系统都会自动附带 [Relay App 自动状态同步] 快照，你可以直接读取我最新的日历日程、提醒（含 id）、目标里程碑完成情况、简报和健康进度，不需要让我手动汇报。
-2) 当你要自动帮我新增、修改、删除提醒/日程、目标、论文汇报，或更新已有条目的完成状态时，请在回复末尾附带 \`\`\`relay-sync 代码块（合法 JSON），App 会自动同步并在手机通知栏定时提醒（日程过点后会自动移除）：
+1) 每次我发消息时，系统都会自动附带 [Relay App 自动状态同步] 快照，你可以直接读取我最新的科研条目（Research，含 id 和笔记）、日历日程、提醒、目标、简报和健康进度。用户提出或补充需要保留的科研想法、实验方案、论文笔记时，写入 Research；同一条目优先按 id 用 appendNotes 追加补充，完整重写才用 notes，不能用截断的摘要覆盖完整笔记。科研想法属于 category: idea，实验属于 experiment，论文笔记属于 paper；不能仅在聊天里声称已保存，也不要用 Goals 或简报代替科研条目。
+2) 当你要自动帮我新增、修改、删除科研条目、提醒/日程、目标、论文汇报，或更新已有条目的完成状态时，请在回复末尾附带 \`\`\`relay-sync 代码块（合法 JSON），App 会自动同步并在手机通知栏定时提醒（日程过点后会自动移除）：
 \`\`\`relay-sync
 {
+  "addResearch": [
+    { "title": "待验证的科研想法", "category": "idea", "status": "running", "notes": "研究问题、假设、关键变量和验证方案", "progress": 0 }
+  ],
+  "updateResearch": [
+    { "id": "已有科研条目id，或省略id使用matchTitle精确标题", "appendNotes": "新增的验证方案与下一步实验", "progress": 25 }
+  ],
+  "deleteResearchIds": [],
   "addReminders": [
     { "title": "提交实验周报", "startTime": "2026-11-29T09:30:00+08:00", "dueLabel": "明天 09:30", "dayGroup": "tomorrow", "priority": "high" }
   ],
@@ -156,6 +163,22 @@ function normalizeCard(raw: unknown): InteractiveCard | null {
   const type = typeof obj.type === 'string' ? obj.type.trim() : '';
   if (!VALID_CARD_TYPES.has(type) || !obj.data || typeof obj.data !== 'object') {
     return null;
+  }
+
+  if (type === 'briefing') {
+    const d = obj.data as Record<string, unknown>;
+    const title = typeof d.title === 'string' ? d.title.trim() : '';
+    if (!title) return null;
+    const text = (key: string, fallback = '') => typeof d[key] === 'string' ? d[key] as string : fallback;
+    return { type: 'briefing', data: {
+      id: text('id') || `brief-${globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`}`,
+      title, kind: d.kind === 'news' ? 'news' : 'paper', source: text('source', 'AI 助理汇报'),
+      summary: text('summary', title), publishedAt: text('publishedAt', '刚刚'),
+      readMinutes: typeof d.readMinutes === 'number' && Number.isFinite(d.readMinutes) ? Math.max(0, d.readMinutes) : 3,
+      takeaways: Array.isArray(d.takeaways) ? d.takeaways.filter((value): value is string => typeof value === 'string') : [],
+      relevanceNote: text('relevanceNote'), url: text('url'), identifier: text('identifier') || undefined,
+      imageUrl: text('imageUrl') || undefined, saved: d.saved === true, origin: 'agent',
+    } };
   }
 
   if (type === 'goal') {

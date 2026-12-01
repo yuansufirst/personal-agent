@@ -1,10 +1,12 @@
 import type {
   AgentToolStep,
+  AgentAppSyncPayload,
   ChatAttachment,
   ChatMessage,
   ConnectionConfig,
   RemoteSessionSummary,
   ReplyReceiptTarget,
+  InteractiveCard,
 } from '../types/relay';
 import { ReplyCompletionTracker, type DeliveryAck } from './deliveryReceipts';
 import { extractRelayCards, type AgentReplyChunk } from './agentClient';
@@ -1512,8 +1514,9 @@ export function extractMessagesFromFollowRecords(
       out.push({
         id: `hist-rec-${sessionId || 'session'}-t${current.turn ?? 'x'}-${out.length}`,
         role: 'assistant',
-        content: parsed.cleanText || text,
+        content: parsed.cleanText || (parsed.syncPayloads.length ? '已同步到 App' : text),
         cards: parsed.cards.length > 0 ? parsed.cards : undefined,
+        syncPayloads: parsed.syncPayloads.length > 0 ? parsed.syncPayloads : undefined,
         timestamp: formatShortTime(current.ts),
         turnId: current.turn,
         seq: current.seq,
@@ -1724,12 +1727,13 @@ export function extractHistoryMessagesFromSnapshot(
       : `${role}:${normalizeMessageFingerprint(trimmed)}:${idx ?? results.length}:${attachments?.length || 0}`;
     if (seenKeys.has(dedupKey)) return;
     seenKeys.add(dedupKey);
-    const parsed = role === 'assistant' ? extractRelayCards(trimmed) : { cleanText: trimmed, cards: [] };
+    const parsed = role === 'assistant' ? extractRelayCards(trimmed) : { cleanText: trimmed, cards: [], syncPayloads: [] };
     results.push({
       id: stableId || `hist-${role}-${results.length}-${Date.now().toString(36)}`,
       role,
-      content: parsed.cleanText || trimmed,
+      content: parsed.cleanText || (parsed.syncPayloads.length ? '已同步到 App' : trimmed),
       cards: parsed.cards.length > 0 ? parsed.cards : undefined,
+      syncPayloads: parsed.syncPayloads.length > 0 ? parsed.syncPayloads : undefined,
       attachments: hasAtts ? attachments : undefined,
       timestamp: formatShortTime(ts),
     });
@@ -1874,6 +1878,7 @@ function mergeChatMessage(existing: ChatMessage, incoming: ChatMessage): ChatMes
       ? incomingContent : existingContent,
     attachments: incoming.attachments?.length ? incoming.attachments : existing.attachments,
     cards: incoming.cards?.length ? incoming.cards : existing.cards,
+    syncPayloads: incoming.syncPayloads?.length ? incoming.syncPayloads : existing.syncPayloads,
     thinking: incoming.thinking || existing.thinking,
     toolSteps: incoming.toolSteps?.length ? incoming.toolSteps : existing.toolSteps,
     streaming: incoming.streaming ?? existing.streaming,
@@ -2968,6 +2973,8 @@ export function streamDshMuxReply(
     let receiptTracker: ReplyCompletionTracker | null = null;
     let completedReply: ReplyReceiptTarget | undefined;
     let accumulated = '';
+    let recoveredCards: InteractiveCard[] = [];
+    let recoveredSyncPayloads: AgentAppSyncPayload[] = [];
     let accumulatedThinking = '';
     const toolStepsMap = new Map<string, AgentToolStep>();
     const receivedAttachments: ChatAttachment[] = [];
@@ -3026,6 +3033,8 @@ export function streamDshMuxReply(
     const emitUpdate = (done: boolean) => {
       if (settled) return;
       const { cleanText, cards, syncPayloads } = extractRelayCards(accumulated);
+      const effectiveCards = cards.length ? cards : recoveredCards;
+      const effectiveSync = syncPayloads.length ? syncPayloads : recoveredSyncPayloads;
       const steps = Array.from(toolStepsMap.values()).map((s) =>
         done && s.status === 'running' ? { ...s, status: 'done' as const } : s
       );
@@ -3034,11 +3043,11 @@ export function streamDshMuxReply(
         ...(done && completedReply ? { replyReceipt: completedReply, turnId: completedReply.turnId } : {}),
         text: done
           ? cleanText ||
-            accumulated ||
+            (effectiveSync.length ? '已同步到 App' : accumulated) ||
             (receivedAttachments.length > 0 ? '已为你发送以下文件：' : '（Agent 已完成本轮回复）')
           : cleanText,
-        cards,
-        syncPayloads: syncPayloads.length > 0 ? syncPayloads : undefined,
+        cards: effectiveCards,
+        syncPayloads: effectiveSync.length > 0 ? effectiveSync : undefined,
         attachments: receivedAttachments.length > 0 ? [...receivedAttachments] : undefined,
         thinking: accumulatedThinking || undefined,
         toolSteps: steps.length > 0 ? steps : undefined,
@@ -3180,6 +3189,8 @@ export function streamDshMuxReply(
       }
       currentTurnId = latest.turnId ?? currentTurnId;
       completedReply = latest.replyReceipt;
+      recoveredCards = latest.cards || [];
+      recoveredSyncPayloads = latest.syncPayloads || [];
 
       if (toolStepsMap.has('relay-reconnect')) {
         toolStepsMap.set('relay-reconnect', {
@@ -3314,6 +3325,8 @@ export function streamDshMuxReply(
           emitUpdate(false);
         } else if (info.fullText) {
           // Authoritative full text frame replaces accumulated cleanly (zero duplication)
+          recoveredCards = [];
+          recoveredSyncPayloads = [];
           accumulated = info.fullText;
           emitUpdate(Boolean(info.done));
         }
