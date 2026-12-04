@@ -17,6 +17,8 @@ public class FinanceNotificationParserTest {
         assertEquals(123456L, ali("你已成功付款1,234.56元").amountMinor);
         FinanceNotificationParser.Payment bank = FinanceNotificationParser.parse("bank.app", "招商银行", "动账通知", "您尾号1234的借记卡消费人民币600.50元，余额2000.00元");
         assertNotNull(bank); assertEquals("bank", bank.channel); assertEquals(60050L, bank.amountMinor);
+        assertEquals(50000L, ali("付款金额500元，支付完成").amountMinor);
+        assertEquals(50000L, ali("付款金额500,支付完成").amountMinor);
     }
     @Test public void receiptsIncomeAndRefunds() {
         assertEquals("income", wx("微信收款助手", "收款到账1000.00元").direction);
@@ -32,6 +34,7 @@ public class FinanceNotificationParserTest {
     @Test public void ambiguousAmountsStayUnrecorded() {
         assertNull(ali("付款金额500元，付款金额600元"));
         assertNull(ali("付款金额500元，退款金额500元"));
+        assertNull(ali("付款金额500元，退款金额600元"));
         assertNull(ali("新通知"));
     }
     @Test public void onlyLargeExpensesLeaveTheDevice() {

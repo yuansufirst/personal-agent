@@ -86,8 +86,11 @@ public final class FinanceNotificationParser {
             String raw = matcher.group(1);
             if (raw == null && matcher.groupCount() > 1) raw = matcher.group(2);
             // Reject a truncated match (three decimal places / malformed grouping).
-            int end = matcher.end();
-            if (end < content.length() && (content.charAt(end) == '.' || content.charAt(end) == ',' || Character.isDigit(content.charAt(end)))) return null;
+            // Check the number boundary, not trailing punctuation after its unit.
+            // NFKC turns a normal Chinese sentence comma into an ASCII comma.
+            int end = matcher.end(matcher.group(1) != null ? 1 : 2);
+            if (end < content.length() && (content.charAt(end) == '.' || Character.isDigit(content.charAt(end))
+                || (content.charAt(end) == ',' && end + 1 < content.length() && Character.isDigit(content.charAt(end + 1))))) return null;
             try {
                 long next = new BigDecimal(raw.replace(",", "")).movePointRight(2).longValueExact();
                 if (value != null && value != next) return null;
