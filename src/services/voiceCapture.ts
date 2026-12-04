@@ -23,6 +23,7 @@ export interface CapturedAudio {
 
 export interface VoiceSessionHandle {
   stop: () => void;
+  cancel: () => void;
 }
 
 export interface VoiceInputCallbacks {
@@ -284,35 +285,41 @@ export async function startServerVoiceInput(
 
   const capture = source;
   let finishing = false;
+  let cancelled = false;
+  let controller: AbortController | null = null;
 
   const finish = async () => {
-    if (finishing) return;
+    if (finishing || cancelled) return;
     finishing = true;
     callbacks.onStateChange(false);
     callbacks.onBusyChange?.(true);
     let recorded: CapturedAudio | null = null;
     try {
       recorded = await capture.stop();
+      if (cancelled) return;
       if (recorded.durationMs < MIN_SPEECH_MS || recorded.bytes === 0) {
         callbacks.onError('说话时间太短，再按一次试试');
         return;
       }
-      const controller = new AbortController();
-      const timer = window.setTimeout(() => controller.abort(), 60_000);
+      const requestController = new AbortController();
+      controller = requestController;
+      const timer = window.setTimeout(() => requestController.abort(), 60_000);
       try {
-        const text = await transcribePcm(serverUrl, recorded, controller.signal);
-        callbacks.onTranscript(text);
+        const text = await transcribePcm(serverUrl, recorded, requestController.signal);
+        if (!cancelled) callbacks.onTranscript(text);
       } finally {
         window.clearTimeout(timer);
       }
     } catch (err) {
+      if (cancelled) return;
       const reason = err instanceof Error ? err.message : '语音转写失败，请重试';
       const detail = recorded
         ? `（${(recorded.durationMs / 1000).toFixed(1)}s / ${Math.round(recorded.bytes / 1024)}KB）`
         : '';
       callbacks.onError(`语音失败：${reason}${detail}`);
     } finally {
-      callbacks.onBusyChange?.(false);
+      controller = null;
+      if (!cancelled) callbacks.onBusyChange?.(false);
     }
   };
 
@@ -324,6 +331,19 @@ export async function startServerVoiceInput(
   return {
     stop: () => {
       void finish();
+    },
+    cancel: () => {
+      if (cancelled) return;
+      cancelled = true;
+      autoStopRef = null;
+      controller?.abort();
+      // stop() finalizes and uploads; cancellation only releases the recorder.
+      if (!finishing) {
+        finishing = true;
+        void capture.stop().catch(() => undefined);
+      }
+      callbacks.onStateChange(false);
+      callbacks.onBusyChange?.(false);
     },
   };
 }

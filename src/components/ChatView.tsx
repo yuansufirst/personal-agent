@@ -364,6 +364,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const speechSessionRef = useRef<SpeechSessionHandle | null>(null);
+  const voiceRunRef = useRef(0);
+  const voiceStartingRef = useRef(false);
   const voiceBaseInputRef = useRef<string>('');
   const voiceDiscardRef = useRef<boolean>(false);
   const voiceAutoSendRef = useRef<boolean>(false);
@@ -456,7 +458,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   useEffect(() => {
     return () => {
-      speechSessionRef.current?.stop();
+      voiceRunRef.current += 1;
+      speechSessionRef.current?.cancel();
     };
   }, []);
 
@@ -587,22 +590,24 @@ export const ChatView: React.FC<ChatViewProps> = ({
   };
 
   const handleStartVoice = async () => {
-    if (listening || transcribing) return;
+    if (listening || transcribing || voiceStartingRef.current) return;
+    voiceStartingRef.current = true;
+    const run = ++voiceRunRef.current;
     setTrayOpen(false);
     setTraySubPanel('none');
     voiceDiscardRef.current = false;
     voiceAutoSendRef.current = false;
-    voiceBaseInputRef.current = input.trim();
+    voiceBaseInputRef.current = input;
+    const draftBeforeRecording = input.trim();
 
     const session = await startVoiceRecognition(
       {
         onTranscript: (transcript, isFinal) => {
-          if (voiceDiscardRef.current) return;
-          const prefix = voiceBaseInputRef.current;
+          if (run !== voiceRunRef.current || voiceDiscardRef.current) return;
+          const prefix = draftBeforeRecording;
           const combined = prefix ? `${prefix} ${transcript}` : transcript;
           setInput(combined);
           if (isFinal) {
-            voiceBaseInputRef.current = combined;
             speechSessionRef.current = null;
             if (voiceAutoSendRef.current && combined.trim()) {
               voiceAutoSendRef.current = false;
@@ -611,9 +616,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
           }
         },
         onStateChange: (active) => {
+          if (run !== voiceRunRef.current) return;
           setListening(active);
         },
         onError: (msg) => {
+          if (run !== voiceRunRef.current) return;
           speechSessionRef.current = null;
           voiceAutoSendRef.current = false;
           setListening(false);
@@ -625,6 +632,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       {
         serverUrl: config.serverUrl,
         onBusyChange: (busy) => {
+          if (run !== voiceRunRef.current) return;
           if (voiceDiscardRef.current) {
             setTranscribing(false);
             return;
@@ -634,19 +642,26 @@ export const ChatView: React.FC<ChatViewProps> = ({
       }
     );
 
+    voiceStartingRef.current = false;
+    if (run !== voiceRunRef.current) {
+      session?.cancel();
+      return;
+    }
     if (session) {
       speechSessionRef.current = session;
     }
   };
 
   const handleCancelVoice = () => {
+    voiceRunRef.current += 1;
     voiceDiscardRef.current = true;
     voiceAutoSendRef.current = false;
-    speechSessionRef.current?.stop();
+    speechSessionRef.current?.cancel();
     speechSessionRef.current = null;
     setListening(false);
     setTranscribing(false);
     setVoiceSeconds(0);
+    latestInputRef.current = voiceBaseInputRef.current;
     setInput(voiceBaseInputRef.current);
   };
 
@@ -655,15 +670,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     voiceAutoSendRef.current = true;
     if (listening) {
       speechSessionRef.current?.stop();
-      speechSessionRef.current = null;
       setListening(false);
-      // If browser/native speech already populated interim text synchronously, send after brief grace tick
-      window.setTimeout(() => {
-        if (voiceAutoSendRef.current && !transcribing && latestInputRef.current.trim()) {
-          voiceAutoSendRef.current = false;
-          dispatchMessageText(latestInputRef.current);
-        }
-      }, 260);
     } else if (!transcribing && latestInputRef.current.trim()) {
       voiceAutoSendRef.current = false;
       dispatchMessageText(latestInputRef.current);

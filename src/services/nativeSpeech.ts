@@ -27,6 +27,7 @@ interface SpeechRecognitionLike {
 
 export interface SpeechSessionHandle {
   stop: () => void;
+  cancel: () => void;
 }
 
 export interface StartVoiceOptions {
@@ -69,6 +70,7 @@ export async function startVoiceRecognition(
   // Prefer native Android SpeechRecognizer / RecognizerIntent inside the APK
   if (Capacitor.isNativePlatform() && Capacitor.isPluginAvailable('NativeSpeech')) {
     const handles: PluginListenerHandle[] = [];
+    let cancelled = false;
     let fallbackTriggered = false;
     const cleanup = () => {
       for (const h of handles) {
@@ -79,6 +81,7 @@ export async function startVoiceRecognition(
 
     try {
       const hRes = await NativeSpeech.addListener('speechResult', (ev) => {
+        if (cancelled) return;
         if (ev.transcript) {
           callbacks.onTranscript(ev.transcript, Boolean(ev.isFinal));
         }
@@ -88,17 +91,21 @@ export async function startVoiceRecognition(
         }
       });
       const hState = await NativeSpeech.addListener('speechState', (ev) => {
+        if (cancelled) return;
         callbacks.onStateChange(Boolean(ev.listening));
       });
       const hErr = await NativeSpeech.addListener('speechError', (ev) => {
+        if (cancelled) return;
         if (ev.fallbackAvailable && !fallbackTriggered) {
           fallbackTriggered = true;
           void NativeSpeech.startDialog({ language: 'zh-CN' })
             .then(() => {
+              if (cancelled) return;
               callbacks.onStateChange(false);
               cleanup();
             })
             .catch((dialogErr) => {
+              if (cancelled) return;
               callbacks.onStateChange(false);
               cleanup();
               callbacks.onError(
@@ -124,7 +131,12 @@ export async function startVoiceRecognition(
         stop: () => {
           void NativeSpeech.stop().catch(() => undefined);
           callbacks.onStateChange(false);
+        },
+        cancel: () => {
+          cancelled = true;
           cleanup();
+          void NativeSpeech.stop().catch(() => undefined);
+          callbacks.onStateChange(false);
         },
       };
     } catch (err) {
@@ -153,16 +165,19 @@ export async function startVoiceRecognition(
 
   try {
     const rec = new SpeechRec();
+    let cancelled = false;
     rec.lang = 'zh-CN';
     rec.interimResults = false;
     rec.maxAlternatives = 1;
     rec.onresult = (event) => {
+      if (cancelled) return;
       const transcript = event.results[0]?.[0]?.transcript;
       if (transcript) {
         callbacks.onTranscript(transcript, true);
       }
     };
     rec.onerror = (ev) => {
+      if (cancelled) return;
       callbacks.onStateChange(false);
       const code = ev?.error || '';
       if (code === 'not-allowed' || code === 'service-not-allowed') {
@@ -172,6 +187,7 @@ export async function startVoiceRecognition(
       }
     };
     rec.onend = () => {
+      if (cancelled) return;
       callbacks.onStateChange(false);
     };
     callbacks.onStateChange(true);
@@ -183,6 +199,14 @@ export async function startVoiceRecognition(
         } catch {
           // ignore
         }
+        callbacks.onStateChange(false);
+      },
+      cancel: () => {
+        cancelled = true;
+        rec.onresult = null;
+        rec.onerror = null;
+        rec.onend = null;
+        try { rec.stop(); } catch { /* already stopped */ }
         callbacks.onStateChange(false);
       },
     };

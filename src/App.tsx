@@ -376,6 +376,8 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
   const [liveFollowingSessionId, setLiveFollowingSessionId] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const inPlaceSpeechRef = useRef<SpeechSessionHandle | null>(null);
+  const inPlaceVoiceRunRef = useRef(0);
+  const inPlaceVoiceStartingRef = useRef(false);
   const inPlaceDiscardRef = useRef<boolean>(false);
   const inPlaceAutoSendRef = useRef<boolean>(false);
   const inPlaceTranscriptRef = useRef<string>('');
@@ -566,7 +568,8 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
 
   useEffect(() => {
     return () => {
-      inPlaceSpeechRef.current?.stop();
+      inPlaceVoiceRunRef.current += 1;
+      inPlaceSpeechRef.current?.cancel();
     };
   }, []);
 
@@ -1672,27 +1675,32 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
   };
 
   const handleCancelInPlaceVoice = () => {
+    inPlaceVoiceRunRef.current += 1;
     inPlaceDiscardRef.current = true;
     inPlaceAutoSendRef.current = false;
-    inPlaceSpeechRef.current?.stop();
+    inPlaceSpeechRef.current?.cancel();
     inPlaceSpeechRef.current = null;
     setInPlaceListening(false);
     setInPlaceTranscribing(false);
     setInPlaceSeconds(0);
+    inPlaceTranscriptRef.current = '';
     setInPlaceTranscript('');
   };
 
   const handleStartInPlaceVoice = async () => {
-    if (inPlaceListening || inPlaceTranscribing) return;
+    if (inPlaceListening || inPlaceTranscribing || inPlaceVoiceStartingRef.current) return;
+    inPlaceVoiceStartingRef.current = true;
+    const run = ++inPlaceVoiceRunRef.current;
     inPlaceDiscardRef.current = false;
     inPlaceAutoSendRef.current = false;
+    inPlaceTranscriptRef.current = '';
     setInPlaceTranscript('');
     setInPlaceMiniReplyPrompt(null);
 
     const session = await startVoiceRecognition(
       {
         onTranscript: (transcript, isFinal) => {
-          if (inPlaceDiscardRef.current) return;
+          if (run !== inPlaceVoiceRunRef.current || inPlaceDiscardRef.current) return;
           setInPlaceTranscript(transcript);
           if (isFinal) {
             inPlaceSpeechRef.current = null;
@@ -1703,9 +1711,11 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
           }
         },
         onStateChange: (active) => {
+          if (run !== inPlaceVoiceRunRef.current) return;
           setInPlaceListening(active);
         },
         onError: (msg) => {
+          if (run !== inPlaceVoiceRunRef.current) return;
           inPlaceSpeechRef.current = null;
           inPlaceAutoSendRef.current = false;
           setInPlaceListening(false);
@@ -1717,6 +1727,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
       {
         serverUrl: config.serverUrl,
         onBusyChange: (busy) => {
+          if (run !== inPlaceVoiceRunRef.current) return;
           if (inPlaceDiscardRef.current) {
             setInPlaceTranscribing(false);
             return;
@@ -1726,6 +1737,11 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
       }
     );
 
+    inPlaceVoiceStartingRef.current = false;
+    if (run !== inPlaceVoiceRunRef.current) {
+      session?.cancel();
+      return;
+    }
     if (session) {
       inPlaceSpeechRef.current = session;
     }
@@ -1736,14 +1752,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
     inPlaceAutoSendRef.current = true;
     if (inPlaceListening) {
       inPlaceSpeechRef.current?.stop();
-      inPlaceSpeechRef.current = null;
       setInPlaceListening(false);
-      window.setTimeout(() => {
-        if (inPlaceAutoSendRef.current && !inPlaceTranscribing && inPlaceTranscriptRef.current.trim()) {
-          inPlaceAutoSendRef.current = false;
-          dispatchInPlaceVoiceText(inPlaceTranscriptRef.current);
-        }
-      }, 260);
     } else if (!inPlaceTranscribing && inPlaceTranscriptRef.current.trim()) {
       inPlaceAutoSendRef.current = false;
       dispatchInPlaceVoiceText(inPlaceTranscriptRef.current);
