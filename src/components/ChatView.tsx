@@ -4,6 +4,8 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   Check,
   Copy,
+  ThumbsUp,
+  ThumbsDown,
   Download,
   Loader2,
   MessageSquareText,
@@ -38,6 +40,7 @@ import type {
   BriefingItem,
   ChatAttachment,
   ChatMessage,
+  MessageQuote,
   ConnectionConfig,
   DeviceActionItem,
   DeviceCapabilityKey,
@@ -50,7 +53,9 @@ import { SLASH_COMMANDS } from '../data/initialData';
 import { InteractiveCardRenderer } from './InteractiveCards';
 import { MarkdownMessage } from './MarkdownMessage';
 import { MuseAvatarHeader } from './MuseAvatarHeader';
-import { AgentTraceBlock } from './AgentTraceBlock';
+import { MessageActions } from './MessageActions';
+import { ChatCardPreview } from './ChatCardPreview';
+import { visibleAssistantText } from '../services/messagePresentation';
 import { resolveAvatarSrc } from '../services/avatarPresets';
 import { startVoiceRecognition, type SpeechSessionHandle } from '../services/nativeSpeech';
 import { captureCapabilityContext } from '../services/deviceBridge';
@@ -76,7 +81,8 @@ interface ChatViewProps {
   config: ConnectionConfig;
   isStreaming: boolean;
   isStopping?: boolean;
-  onSendMessage: (text: string, attachments?: ChatAttachment[]) => void;
+  onSendMessage: (text: string, attachments?: ChatAttachment[], quote?: MessageQuote) => void;
+  onMessageFeedback: (id: string, feedback?: 'like' | 'dislike') => void;
   onStopStreaming: () => void;
   onNewSession: () => void;
   onOpenSettings: () => void;
@@ -252,6 +258,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   isStreaming,
   isStopping = false,
   onSendMessage,
+  onMessageFeedback,
   onStopStreaming,
   onNewSession,
   onOpenDrawer,
@@ -321,6 +328,23 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const avatarSrc = resolveAvatarSrc(agentProfile);
 
   const [input, setInput] = useState('');
+  const [pendingQuote, setPendingQuote] = useState<MessageQuote | null>(null);
+  const composerDockRef = useRef<HTMLDivElement>(null);
+  useEffect(() => setPendingQuote(null), [safeSession.id]);
+  useEffect(() => {
+    if (!pendingQuote) return;
+    const id = window.setTimeout(() => textareaRef.current?.focus(), 0);
+    return () => window.clearTimeout(id);
+  }, [pendingQuote]);
+  useEffect(() => {
+    const dock = composerDockRef.current; if (!dock) return;
+    const resize = new ResizeObserver(() => {
+      const stream = scrollContainerRef.current; if (!stream) return;
+      stream.style.paddingBottom = `${dock.getBoundingClientRect().height + 20}px`;
+      if (isNearBottomRef.current) stream.scrollTop = stream.scrollHeight;
+    });
+    resize.observe(dock); return () => resize.disconnect();
+  }, []);
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [processingFiles, setProcessingFiles] = useState(false);
   const [listening, setListening] = useState(false);
@@ -507,7 +531,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   const dispatchMessageText = (textOverride?: string) => {
     const trimmed = (textOverride ?? latestInputRef.current).trim();
-    if ((!trimmed && attachments.length === 0) || processingFiles) return;
+    if ((!trimmed && attachments.length === 0) || processingFiles || isStopping) return;
 
     if (trimmed === '/new') {
       onNewSession();
@@ -526,7 +550,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
         ? `${rawBody}\n\n[卡片格式提示] ${pendingCardTrigger.protocolHint}`
         : rawBody;
 
-    onSendMessage(finalPayload, attachments.length > 0 ? attachments : undefined);
+    onSendMessage(finalPayload, attachments.length > 0 ? attachments : undefined, pendingQuote || undefined);
+    setPendingQuote(null);
     setInput('');
     setAttachments([]);
     setPendingCardTrigger(null);
@@ -545,7 +570,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       handleSubmit();
     }
@@ -704,6 +729,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         className="chat-message-stream min-h-0 flex-1 overflow-y-auto px-4 pb-4 sm:px-6"
         aria-label="对话消息"
       >
+        <MessageActions messages={messages} sessionId={safeSession.id} agentName={agentProfile.name} onQuote={quote => { setPendingQuote(quote); textareaRef.current?.focus(); }} onFeedback={onMessageFeedback} onShowToast={onShowToast}>
         <div className="mx-auto max-w-[740px] space-y-6 pb-3">
           {isLoadingHistory && messages.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-28 text-center text-[var(--relay-text-faint)]">
@@ -724,58 +750,33 @@ export const ChatView: React.FC<ChatViewProps> = ({
           ) : (
             messages.map((msg) => {
               const isUser = msg.role === 'user';
+              const displayedContent = isUser ? msg.content : visibleAssistantText(msg.content);
               return (
                 <motion.div
                   key={msg.id}
-                  initial={{ opacity: 0, y: 8 }}
-                  animate={{ opacity: 1, y: 0 }}
+                  data-message-id={msg.id}
+                  tabIndex={0}
+                  aria-haspopup="menu"
+                  initial={{ opacity: 0, y: 8, scale: 0.97 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
                   transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
-                  className={isUser ? 'flex justify-end' : 'group'}
+                  className={isUser ? 'relay-message-row relay-message-row-user' : 'relay-message-row relay-message-row-assistant group'}
                 >
                   {isUser ? (
-                    <div className="flex max-w-[90%] items-start justify-end gap-2 sm:max-w-[78%]">
-                      <div className="min-w-0 space-y-2">
-                        {msg.attachments && msg.attachments.length > 0 && (
-                          <div className="flex flex-wrap justify-end gap-2">
-                            {msg.attachments.map((att, idx) => (
-                              <FileAttachmentCard
-                                key={`${msg.id}-uatt-${idx}`}
-                                att={att}
-                                serverUrl={config.serverUrl}
-                                compact
-                                onOpenLightbox={setLightboxImage}
-                                onShowToast={onShowToast}
-                              />
-                            ))}
-                          </div>
-                        )}
-                        {msg.content && (
-                          <div className="chat-bubble-user rounded-[24px] rounded-tr-[8px] px-4 py-3 text-[15px] leading-relaxed text-[var(--relay-text)] whitespace-pre-wrap">
-                            {msg.content}
-                          </div>
-                        )}
-                        <div className="pr-1.5 text-right font-mono-tabular text-[11px] text-[var(--relay-text-faint)]">
-                          {msg.timestamp}
-                        </div>
-                      </div>
-                      <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-black/[0.08] bg-white text-[11px] font-semibold text-zinc-600 shadow-xs dark:border-white/10 dark:bg-zinc-900 dark:text-zinc-300">
-                        Me
-                      </div>
+                    <div className="relay-user-message">
+                      {msg.attachments?.length ? <div className="flex flex-wrap justify-end gap-2">{msg.attachments.map((att,idx)=><FileAttachmentCard key={idx} att={att} serverUrl={config.serverUrl} compact onOpenLightbox={setLightboxImage} onShowToast={onShowToast}/>)}</div> : null}
+                      {(msg.content || msg.quote) && <div className="chat-bubble-user px-4 py-3 whitespace-pre-wrap">
+                        {msg.quote && <button type="button" className="relay-sent-quote" onClick={()=>{const element=[...document.querySelectorAll<HTMLElement>('[data-message-id]')].find(el=>el.dataset.messageId===msg.quote!.messageId);element?.scrollIntoView({block:'center',behavior:'smooth'});}}><strong>{msg.quote.author}</strong><span>{msg.quote.content}</span></button>}
+                        {msg.content}
+                      </div>}
                     </div>
                   ) : (
-                    <div className="min-w-0">
+                    <div className="relay-assistant-message min-w-0">
                       <div className="w-full min-w-0 space-y-2">
-                        <AgentTraceBlock
-                          thinking={msg.thinking}
-                          toolSteps={msg.toolSteps}
-                          elapsedMs={msg.elapsedMs}
-                          streaming={msg.streaming}
-                        />
-
-                        {msg.content && (
+                        {displayedContent && (
                           <div className="chat-bubble-assistant rounded-[24px] rounded-tl-[8px] px-4.5 py-3.5 text-[var(--relay-text)]">
                             <MarkdownMessage
-                              content={msg.content}
+                              content={displayedContent}
                               serverUrl={config.serverUrl}
                               onOpenLightbox={setLightboxImage}
                               onShowToast={onShowToast}
@@ -797,28 +798,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           </div>
                         )}
 
-                        <div className="flex items-center gap-1.5 pl-1.5 text-[11px] text-[var(--relay-text-faint)]">
-                          <span className="font-mono-tabular">{msg.timestamp}</span>
-                          {msg.content && !msg.streaming && (
-                            <button
-                              type="button"
-                              onClick={() => void handleCopyMessage(msg.id, msg.content)}
-                              aria-label="复制"
-                              className="inline-flex h-6 w-6 items-center justify-center rounded-lg text-[var(--relay-text-faint)] opacity-75 transition-all hover:bg-black/[0.05] hover:text-[var(--relay-text)] dark:hover:bg-white/10 sm:opacity-0 sm:group-hover:opacity-100"
-                            >
-                              {copiedMsgId === msg.id ? (
-                                <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
-                              ) : (
-                                <Copy className="h-3 w-3" />
-                              )}
-                            </button>
-                          )}
-                        </div>
-
                         {msg.cards && msg.cards.length > 0 && (
                           <div className="space-y-3 pt-1">
                             {msg.cards.map((card, idx) => (
-                              <InteractiveCardRenderer
+                              <ChatCardPreview
                                 key={`${msg.id}-card-${idx}`}
                                 card={card}
                                 onToggleSaveBriefing={onToggleSaveBriefing}
@@ -839,6 +822,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
                             ))}
                           </div>
                         )}
+                        {msg.streaming && !displayedContent && !msg.cards?.length && <span className="relay-reply-waiting" role="status">正在回复…</span>}
+                        {msg.feedback && <span className="relay-message-feedback" aria-label={msg.feedback==='like'?'已赞同':'已评价为不赞同'}>{msg.feedback==='like'?<ThumbsUp/>:<ThumbsDown/>}</span>}
                       </div>
                     </div>
                   )}
@@ -848,10 +833,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
           )}
           <div ref={bottomRef} />
         </div>
+        </MessageActions>
       </div>
 
       {/* Muse Floating Bottom Composer Dock */}
-      <div className="chat-composer-dock relative shrink-0 px-4 pt-2 pb-2 sm:px-6">
+      <div ref={composerDockRef} className="chat-composer-dock shrink-0 px-4 pt-2 pb-2 sm:px-6">
         <div className="relative mx-auto max-w-[740px]">
           {/* Floating Jump-to-Bottom Button when user scrolled up */}
           <AnimatePresence>
@@ -871,6 +857,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             )}
           </AnimatePresence>
 
+          {pendingQuote && <div className="relay-composer-quote"><div><strong>引用 {pendingQuote.author}</strong><span>{pendingQuote.content}</span></div><button type="button" aria-label="取消引用" onClick={()=>setPendingQuote(null)}><X/></button></div>}
           {/* Live Voice Interim Transcript Chip */}
           <AnimatePresence>
             {isVoiceMode && input.trim() && (
@@ -1277,7 +1264,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={handleKeyDown}
                 onPaste={handlePaste}
-                placeholder="Message"
+                placeholder="和 Relay 说点什么…"
+                aria-label="输入消息"
                 className={`max-h-40 min-h-[46px] flex-1 resize-none bg-transparent px-1.5 py-2.5 text-[15px] leading-6 text-[var(--relay-text)] placeholder:text-zinc-400 focus:outline-none dark:placeholder:text-zinc-500 ${
                   !input ? 'h-[46px] overflow-hidden whitespace-nowrap' : ''
                 }`}

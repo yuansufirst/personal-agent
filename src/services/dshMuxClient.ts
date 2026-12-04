@@ -1,3 +1,4 @@
+import { isReasoningPart, parseQuotedPrompt } from './messagePresentation';
 import type {
   AgentToolStep,
   AgentAppSyncPayload,
@@ -573,7 +574,7 @@ function extractTextParts(content: unknown): string {
         if (part && typeof part === 'object') {
           const p = part as Record<string, unknown>;
           // Skip thinking/reasoning blocks if text blocks exist, or include text parts
-          if (p.type === 'reasoning' || p.type === 'thinking') return '';
+          if (isReasoningPart(p)) return '';
           if (typeof p.text === 'string') return p.text;
           if (typeof p.content === 'string') return p.content;
         }
@@ -584,6 +585,7 @@ function extractTextParts(content: unknown): string {
   }
   if (content && typeof content === 'object') {
     const obj = content as Record<string, unknown>;
+    if (isReasoningPart(obj)) return '';
     if (typeof obj.text === 'string') return obj.text;
     if (typeof obj.delta === 'string') return obj.delta;
     if (obj.parts) return extractTextParts(obj.parts);
@@ -1370,8 +1372,9 @@ export function sanitizeChatMessages(messages: ChatMessage[]): ChatMessage[] {
   return messages.flatMap((message) => {
     if (message.role !== 'user') return [message];
     if (isScheduledReminderPrompt(message.content)) return [];
-    const content = stripAutoInjectedHeaders(message.content);
-    return [content === message.content ? message : { ...message, content }];
+    const parsed = parseQuotedPrompt(stripAutoInjectedHeaders(message.content));
+    if (parsed.content === message.content && !parsed.quote) return [message];
+    return [{ ...message, content: parsed.content, ...(parsed.quote ? { quote: parsed.quote } : {}) }];
   });
 }
 
@@ -1879,6 +1882,8 @@ function mergeChatMessage(existing: ChatMessage, incoming: ChatMessage): ChatMes
     attachments: incoming.attachments?.length ? incoming.attachments : existing.attachments,
     cards: incoming.cards?.length ? incoming.cards : existing.cards,
     syncPayloads: incoming.syncPayloads?.length ? incoming.syncPayloads : existing.syncPayloads,
+    quote: incoming.quote || existing.quote,
+    feedback: existing.feedback ?? incoming.feedback,
     thinking: incoming.thinking || existing.thinking,
     toolSteps: incoming.toolSteps?.length ? incoming.toolSteps : existing.toolSteps,
     streaming: incoming.streaming ?? existing.streaming,

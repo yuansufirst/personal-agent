@@ -1,3 +1,4 @@
+import { quotedPrompt } from './messagePresentation';
 import { BRIEFING_IMAGES } from '../data/initialData';
 import type {
   AgentAppSyncPayload,
@@ -415,7 +416,7 @@ export async function streamAgentReply(
 
     const priorHistory = history.slice(0, -1).slice(-10).map((m) => ({
       role: m.role,
-      content: m.content,
+      content: m.role === 'user' ? quotedPrompt(m.content,m.quote) : m.content,
     }));
 
     const apiMessages = [

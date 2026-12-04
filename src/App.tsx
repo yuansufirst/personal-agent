@@ -23,6 +23,7 @@ import type {
   BriefingItem,
   ChatAttachment,
   ChatMessage,
+  MessageQuote,
   ConnectionConfig,
   DeviceActionItem,
   DeviceContextConfig,
@@ -40,6 +41,8 @@ import type {
   SessionRecord,
   TabKey,
 } from './types/relay';
+import { quotedPrompt } from './services/messagePresentation';
+import type { LibrarySection } from './components/LibraryHome';
 import { streamAgentReply } from './services/agentClient';
 import { buildFiveCardsShowcase } from './services/cardProtocol';
 import {
@@ -329,7 +332,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
   const [deviceContextConfig, setDeviceContextConfig] = useState<DeviceContextConfig>(() =>
     loadFromStorage(STORAGE_KEYS.deviceContext, DEFAULT_DEVICE_CONTEXT_CONFIG)
   );
-  const [spaceSubTab, setSpaceSubTab] = useState<'device' | 'environment' | 'library'>('device');
+  const [spaceSubTab, setSpaceSubTab] = useState<'home' | 'finance' | 'device' | 'environment' | 'library'>('home');
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [libraryPopoverOpen, setLibraryPopoverOpen] = useState(false);
@@ -469,6 +472,11 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
 
   useEffect(() => {
     return registerAndroidBackHandler(() => {
+      const overlayClose = [...document.querySelectorAll<HTMLButtonElement>('[data-relay-overlay-close]')].at(-1);
+      if (overlayClose) {
+        overlayClose.click();
+        return true;
+      }
       if (activeSensitiveConfirm) {
         setSensitiveConfirmQueue((prev) => prev.slice(1));
         return true;
@@ -1337,7 +1345,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
     showToast('已创建新会话');
   };
 
-  const handleSendMessage = async (text: string, attachments?: ChatAttachment[]) => {
+  const handleSendMessage = async (text: string, attachments?: ChatAttachment[], quote?: MessageQuote) => {
     if (stopInFlightRef.current) {
       showToast('正在请求停止云端 Agent，请稍候');
       return;
@@ -1359,6 +1367,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
       id: `user-${Date.now()}`,
       role: 'user',
       content: text,
+      quote,
       timestamp: nowTimeString(),
       attachments,
     };
@@ -1405,7 +1414,8 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
         : config;
 
     try {
-      let promptToSend = text;
+      const userPrompt = quotedPrompt(text, quote);
+      let promptToSend = userPrompt;
       if (config.mode !== 'sandbox') {
         const autoDeviceHeader = await buildAutoContextHeader(deviceContextConfig);
         const autoAppStateHeader =
@@ -1420,7 +1430,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
               })
             : '';
         if (autoAppStateHeader || autoDeviceHeader) {
-          promptToSend = `${autoAppStateHeader}${autoDeviceHeader}${text}`;
+          promptToSend = `${autoAppStateHeader}${autoDeviceHeader}${userPrompt}`;
         }
       }
 
@@ -1577,7 +1587,8 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
   };
   sendMessageRef.current = handleSendMessage;
 
-  const handleSelectLibraryPopover = (dest: LibraryPopoverDestination) => {
+  const handleSelectLibraryPopover = (dest: LibrarySection) => {
+    if (dest === 'finance') { setSpaceSubTab('finance'); setActiveTab('space'); return; }
     if (dest === 'research') {
       setActiveTab('lab');
       return;
@@ -2319,14 +2330,6 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
         </button>
 
         <div className="flex items-center gap-1 shrink-0">
-          <button
-            type="button"
-            onClick={handleNewSession}
-            aria-label="新对话"
-            className="flex h-8 w-8 items-center justify-center rounded-full border border-black/[0.08] bg-zinc-50 text-zinc-700 transition-colors hover:bg-zinc-100 dark:border-white/10 dark:bg-zinc-800 dark:text-zinc-200"
-          >
-            <Plus weight="bold" className="h-4 w-4" />
-          </button>
           {isDrawer && (
             <button
               type="button"
@@ -2354,7 +2357,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
               onClick={() => {
                 if (isLibrary) {
                   if (isDrawer) setDrawerOpen(false);
-                  setLibraryPopoverOpen((prev) => !prev);
+                  setSpaceSubTab('home'); setActiveTab('space'); setLibraryPopoverOpen(false);
                 } else {
                   setLibraryPopoverOpen(false);
                   setActiveTab(key);
@@ -2381,175 +2384,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
         })}
       </nav>
 
-      {/* Card 3: CHATS Bordered Session List Card */}
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[22px] border border-black/[0.08] bg-white shadow-xs dark:border-white/10 dark:bg-zinc-900">
-        <div className="flex items-center justify-between border-b border-black/[0.06] px-3.5 py-2.5 dark:border-white/10">
-          <span className="text-[11px] font-semibold tracking-wider text-[var(--relay-text-muted)] uppercase">
-            Chat
-          </span>
-          <div className="flex items-center gap-0.5">
-            {config.mode === 'dsh-bridge' && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => void handleRefreshSessions(false)}
-                  disabled={isLoadingSessions}
-                  aria-label="刷新会话列表"
-                  title="刷新云端会话列表"
-                  className="flex h-7 w-7 items-center justify-center rounded-full text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-950 disabled:opacity-50 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-                >
-                  <ArrowsClockwise
-                    weight="regular"
-                    className={`h-3.5 w-3.5 ${isLoadingSessions ? 'animate-spin' : ''}`}
-                  />
-                </button>
-              </>
-            )}
-          </div>
-        </div>
-
-        <div className="flex min-h-0 flex-1 flex-col px-2.5 pt-2">
-          {(
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                if (!sidebarBindInput.trim()) return;
-                if (config.mode !== 'dsh-bridge') {
-                  setDrawerOpen(false);
-                  setConnectionOpen(true);
-                  showToast('先连接云端 Agent，即可接入已有 Session ID');
-                  return;
-                }
-                if (await handleBindSessionId(sidebarBindInput)) setSidebarBindInput('');
-              }}
-              className="mb-2 flex items-center gap-1.5"
-            >
-              <input
-                type="text"
-                value={sidebarBindInput}
-                onChange={(e) => setSidebarBindInput(e.target.value)}
-                placeholder="粘贴 Session ID…"
-                aria-label="接入会话 Session ID"
-                className="min-h-[34px] min-w-0 flex-1 rounded-xl border border-black/[0.09] bg-zinc-50 px-2.5 font-mono-tabular text-[11px] text-[var(--relay-text)] placeholder:text-[var(--relay-text-faint)] focus:border-[#1B6EF3] focus:bg-white focus:outline-none dark:border-white/12 dark:bg-zinc-800"
-              />
-              <button
-                type="submit"
-                disabled={!sidebarBindInput.trim() || isLoadingHistory || isStreaming || Boolean(stoppingSessionId)}
-                className="min-h-[34px] shrink-0 rounded-xl bg-zinc-900 px-2.5 text-[11px] font-semibold text-white disabled:opacity-40 dark:bg-[#1B6EF3]"
-              >
-                {isLoadingHistory ? '载入中' : '接入'}
-              </button>
-            </form>
-          )}
-
-          {sessions.length > 3 && (
-            <div className="relative mb-2">
-              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--relay-text-faint)]" />
-              <input
-                type="text"
-                value={sidebarSearch}
-                onChange={(e) => setSidebarSearch(e.target.value)}
-                placeholder="搜索会话…"
-                className="min-h-[34px] w-full rounded-xl border border-black/[0.08] bg-zinc-50 py-1 pr-2.5 pl-8 text-xs text-[var(--relay-text)] placeholder:text-[var(--relay-text-faint)] focus:border-[#1B6EF3] focus:bg-white focus:outline-none dark:border-white/10 dark:bg-zinc-800"
-              />
-            </div>
-          )}
-
-          <div className="flex-1 overflow-y-auto space-y-1 pb-2">
-            {filteredSidebarSessions.map((s) => {
-              const isActive = s.id === activeSession.id && activeTab === 'chat';
-              const isRenaming = renamingSessionId === s.id;
-
-              return (
-                <div
-                  key={s.id}
-                  className={`group flex items-center justify-between gap-1.5 rounded-xl px-2.5 py-2 transition-colors ${
-                    isActive
-                      ? 'bg-zinc-100 text-zinc-950 dark:bg-zinc-800 dark:text-white'
-                      : 'text-[var(--relay-text-muted)] hover:bg-zinc-50 hover:text-[var(--relay-text)] dark:hover:bg-zinc-800/50'
-                  }`}
-                >
-                  {isRenaming ? (
-                    <div className="flex min-w-0 flex-1 items-center gap-1">
-                      <input
-                        type="text"
-                        autoFocus
-                        value={renameDraft}
-                        onChange={(e) => setRenameDraft(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') handleRenameSession(s.id, renameDraft);
-                          if (e.key === 'Escape') setRenamingSessionId(null);
-                        }}
-                        onBlur={() => handleRenameSession(s.id, renameDraft)}
-                        className="min-w-0 flex-1 rounded-lg border border-[#1B6EF3] bg-white px-2 py-0.5 text-xs text-[var(--relay-text)] focus:outline-none dark:bg-zinc-900"
-                      />
-                      <button
-                        type="button"
-                        onMouseDown={(e) => {
-                          e.preventDefault();
-                          handleRenameSession(s.id, renameDraft);
-                        }}
-                        aria-label="保存名称"
-                        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-zinc-900 text-white dark:bg-[#1B6EF3]"
-                      >
-                        <Check className="h-3 w-3" />
-                      </button>
-                    </div>
-                  ) : (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => void handleSelectSession(s.id)}
-                        className="min-w-0 flex-1 text-left"
-                      >
-                        <div className="truncate text-[13px] font-medium text-[var(--relay-text)]">
-                          {s.title}
-                        </div>
-                        <div className="mt-0.5 font-mono-tabular text-[10px] text-[var(--relay-text-faint)]">
-                          {s.source === 'remote' ? '云端' : '本地'} · {s.updatedAt}
-                        </div>
-                        {s.remoteSessionId && (
-                          <div className="mt-0.5 truncate font-mono-tabular text-[10px] text-[var(--relay-text-faint)]" title={s.remoteSessionId}>
-                            {s.remoteSessionId}
-                          </div>
-                        )}
-                      </button>
-
-                      <div className="flex items-center gap-0.5 opacity-70 sm:opacity-0 transition-opacity sm:group-hover:opacity-100">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setRenamingSessionId(s.id);
-                            setRenameDraft(s.title);
-                          }}
-                          aria-label="重命名会话"
-                          className="flex h-6 w-6 items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-200/70 hover:text-zinc-800 dark:hover:bg-zinc-700 dark:hover:text-zinc-100"
-                        >
-                          <Pencil className="h-3 w-3" />
-                        </button>
-                        {sessions.length > 1 && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleDeleteSession(s.id);
-                            }}
-                            aria-label="删除会话"
-                            className="flex h-6 w-6 items-center justify-center rounded-md text-zinc-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-500/15"
-                          >
-                            <Trash weight="duotone" className="h-3.5 w-3.5" />
-                          </button>
-                        )}
-                      </div>
-                    </>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      </div>
+      <div className="flex-1" />
 
       {/* Bottom Dock: Circular Settings Gear Button */}
       <div className="flex items-center justify-between gap-2 pt-0.5">
@@ -2589,7 +2424,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             transition={{ duration: 0.18 }}
-            className="fixed inset-0 z-50 flex bg-black/25 p-2.5 backdrop-blur-[2px] lg:hidden"
+            className="fixed inset-0 z-50 flex bg-black/25 lg:hidden"
             onClick={() => setDrawerOpen(false)}
           >
             <motion.aside
@@ -2598,7 +2433,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
               exit={{ x: '-100%', opacity: 0.8 }}
               transition={{ type: 'spring', stiffness: 380, damping: 36 }}
               onClick={(e) => e.stopPropagation()}
-              className="h-full w-[82vw] max-w-[310px] overflow-hidden rounded-[28px] border border-black/[0.08] bg-[#F7F8FA] shadow-2xl dark:border-white/10 dark:bg-[#12151B]"
+              className="h-full w-[82vw] max-w-[310px] overflow-hidden bg-[var(--relay-bg)]"
             >
               {renderSidebarContent(true)}
             </motion.aside>
@@ -2628,6 +2463,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
             )}
             isStopping={stoppingSessionId === activeSession.id}
             onSendMessage={handleSendMessage}
+            onMessageFeedback={(id, feedback) => { updateSessionMessages(activeSession.id, previous => previous.map(message => message.id === id ? {...message, feedback} : message)); showToast(feedback ? '评价已保存到本机' : '已取消评价'); }}
             onStopStreaming={handleStopStreaming}
             onNewSession={handleNewSession}
             onOpenSettings={() => setSettingsOpen(true)}
@@ -2745,6 +2581,9 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
             onOpenDrawer={() => setDrawerOpen(true)}
             onTapAvatar={handleTapAvatarInPlace}
             initialSubTab={spaceSubTab}
+            onOpenLibrarySection={handleSelectLibraryPopover}
+            financeGoals={goals.filter(goal => goal.category === 'finance')}
+            onOpenFinanceGoals={() => setActiveTab('goals')}
             deviceContextConfig={deviceContextConfig}
             nodes={nodes}
             macros={QUICK_MACROS}
@@ -2811,27 +2650,11 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
         />
       )}
 
-      {/* Floating Library Quick Popover (Left-Middle Sketch Layout) */}
-      <LibraryFloatingPopover
-        open={libraryPopoverOpen}
-        activeDestination={activeLibraryPopoverDest}
-        onClose={() => setLibraryPopoverOpen(false)}
-        onSelect={handleSelectLibraryPopover}
-        variant="mobile-bottom"
-      />
-      <LibraryFloatingPopover
-        open={libraryPopoverOpen}
-        activeDestination={activeLibraryPopoverDest}
-        onClose={() => setLibraryPopoverOpen(false)}
-        onSelect={handleSelectLibraryPopover}
-        variant="desktop-sidebar"
-      />
-
       {/* Mobile Floating 4-Icon Muse Capsule Navigation Bar (Crisp Monochrome) */}
       <div className="relay-mobile-nav-dock shrink-0 px-4 pt-1 lg:hidden">
         <nav
           aria-label="主导航"
-          className="muse-pill mx-auto grid h-[56px] max-w-[440px] grid-cols-4 items-center rounded-[28px] px-2"
+          className="relay-bottom-nav mx-auto grid h-[56px] max-w-[440px] grid-cols-4 items-center px-2"
         >
           {mobileBottomItems.map(({ key, label, Icon }) => {
             const isLibraryBtn = key === 'space';
@@ -2848,25 +2671,17 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
                 whileTap={{ scale: 0.92 }}
                 onClick={() => {
                   if (isLibraryBtn) {
-                    setLibraryPopoverOpen((prev) => !prev);
+                    setSpaceSubTab('home'); setActiveTab('space'); setLibraryPopoverOpen(false);
                   } else {
                     setLibraryPopoverOpen(false);
                     setActiveTab(key);
                   }
                 }}
                 aria-label={label}
-                aria-expanded={isLibraryBtn ? libraryPopoverOpen : undefined}
                 title={label}
                 className="relative flex h-[44px] items-center justify-center rounded-full transition-colors"
               >
-                {active && (
-                  <motion.span
-                    layoutId="muse-mobile-tab-halo"
-                    transition={{ type: 'spring', stiffness: 420, damping: 32 }}
-                    className="absolute h-[40px] w-[52px] rounded-full bg-zinc-100/95 dark:bg-zinc-800"
-                  />
-                )}
-                <Icon className="relative z-10 h-[22px] w-[22px]" active={active} />
+                <Icon className={`relative z-10 h-7 w-7 ${active ? 'relay-nav-active' : 'relay-nav-inactive'}`} active={active} />
               </motion.button>
             );
           })}

@@ -35,9 +35,9 @@ export const MuseAvatarHeader: React.FC<MuseAvatarHeaderProps> = ({
           type="button"
           onClick={onOpenDrawer}
           aria-label="菜单"
-          className="absolute top-1 left-0 flex h-10 w-10 items-center justify-center rounded-full border border-black/[0.07] bg-white shadow-xs transition-colors hover:bg-zinc-50 active:scale-95 dark:border-white/10 dark:bg-zinc-900 lg:hidden"
+          className="relay-icon-button absolute top-1 left-0 lg:hidden"
         >
-          <NavMenuIcon className="h-[18px] w-[18px]" />
+          <NavMenuIcon className="h-[26px] w-[26px]" />
         </button>
       )}
 
@@ -74,19 +74,9 @@ export const MuseAvatarHeader: React.FC<MuseAvatarHeaderProps> = ({
             </div>
           )}
 
-          {/* Subtle mic badge signaling one-tap voice input */}
-          <span
-            className={`absolute -right-0.5 bottom-0.5 flex h-5 w-5 items-center justify-center rounded-full border shadow-xs transition-colors ${
-              isVoiceActive
-                ? 'border-sky-500 bg-sky-500 text-white'
-                : 'border-black/[0.07] bg-white text-sky-600 dark:border-white/12 dark:bg-zinc-900 dark:text-sky-400'
-            }`}
-          >
-            <Microphone weight={isVoiceActive ? 'fill' : 'duotone'} className="h-3 w-3" />
-          </span>
         </div>
 
-        <span className="-mt-1.5 relative z-10 max-w-[180px] truncate rounded-full border border-black/[0.07] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[var(--relay-text)] shadow-xs dark:border-white/12 dark:bg-zinc-900">
+        <span className="relay-avatar-name max-w-[180px] truncate text-[var(--relay-text)]">
           {aiName}
         </span>
       </motion.button>

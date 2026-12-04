@@ -18,8 +18,10 @@ import type {
   DeviceContextConfig,
   MeshFileItem,
   MeshNode,
+  GoalItem,
   QuickMacro,
 } from '../types/relay';
+import { LibraryHome, type LibrarySection } from './LibraryHome';
 import { DeviceHubView } from './DeviceHubView';
 import { MuseAvatarHeader } from './MuseAvatarHeader';
 import {
@@ -39,7 +41,10 @@ interface SpaceViewProps {
   isVoiceActive?: boolean;
   onOpenDrawer?: () => void;
   onTapAvatar?: () => void;
-  initialSubTab?: 'device' | 'environment' | 'library';
+  initialSubTab?: 'home' | 'finance' | 'device' | 'environment' | 'library';
+  onOpenLibrarySection: (section: LibrarySection) => void;
+  financeGoals: GoalItem[];
+  onOpenFinanceGoals: () => void;
   deviceContextConfig: DeviceContextConfig;
   nodes: MeshNode[];
   macros: QuickMacro[];
@@ -63,7 +68,7 @@ interface SpaceViewProps {
   onShowToast: (msg: string) => void;
 }
 
-type SpaceTab = 'device' | 'environment' | 'library';
+type SpaceTab = 'home' | 'finance' | 'device' | 'environment' | 'library';
 
 export const SpaceView: React.FC<SpaceViewProps> = ({
   config,
@@ -71,7 +76,10 @@ export const SpaceView: React.FC<SpaceViewProps> = ({
   isVoiceActive = false,
   onOpenDrawer,
   onTapAvatar,
-  initialSubTab = 'device',
+  initialSubTab = 'home',
+  onOpenLibrarySection,
+  financeGoals,
+  onOpenFinanceGoals,
   deviceContextConfig,
   nodes,
   macros,
@@ -95,7 +103,7 @@ export const SpaceView: React.FC<SpaceViewProps> = ({
   onShowToast,
 }) => {
   const [subTab, setSubTab] = useState<SpaceTab>(initialSubTab);
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     setSubTab(initialSubTab);
   }, [initialSubTab]);
   const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
@@ -123,6 +131,9 @@ export const SpaceView: React.FC<SpaceViewProps> = ({
         onTapAvatar={onTapAvatar}
       />
 
+      {subTab === 'home' && <LibraryHome onSelect={onOpenLibrarySection}/>}
+      {subTab === 'finance' && <section className="muse-card p-5 space-y-4"><h1 className="text-xl font-semibold">财务</h1>{financeGoals.length ? financeGoals.map(goal => <article key={goal.id}><h2 className="font-semibold">{goal.title}</h2><p className="relay-reading">{goal.notes}</p></article>) : <p className="relay-reading text-[var(--relay-text-muted)]">暂无财务目标</p>}<button type="button" onClick={onOpenFinanceGoals} className="relay-text-action">在 Goals 中管理</button></section>}
+      {subTab !== 'home' && subTab !== 'finance' && <>
       {/* Symbol-Led Sub-Tab Switcher */}
       <div className="flex items-center justify-center">
         <div className="inline-flex items-center gap-1 rounded-full border border-black/[0.07] bg-white p-1 shadow-xs dark:border-white/10 dark:bg-zinc-900">
@@ -461,12 +472,13 @@ export const SpaceView: React.FC<SpaceViewProps> = ({
         </div>
       )}
 
+      </>}
       {/* Briefing Reader Modal (Portal to document.body) */}
       {typeof document !== 'undefined' &&
         selectedBriefing &&
         createPortal(
           <div
-            className="fixed inset-0 z-[100] flex items-end justify-center bg-black/40 pb-safe backdrop-blur-xs sm:items-center sm:p-4 dark:bg-black/60"
+            className="fixed inset-0 z-[100] flex items-center justify-center bg-black/45 p-5 dark:bg-black/60"
             onClick={() => onSelectBriefing(null)}
           >
             <div
@@ -522,7 +534,7 @@ export const SpaceView: React.FC<SpaceViewProps> = ({
         previewFile &&
         createPortal(
           <div
-            className="fixed inset-0 z-[100] flex items-end justify-center bg-black/40 pb-safe backdrop-blur-xs sm:items-center sm:p-4 dark:bg-black/60"
+            className="fixed inset-0 z-[100] flex items-center justify-center bg-black/45 p-5 dark:bg-black/60"
             onClick={() => onSelectPreviewFile(null)}
           >
             <div

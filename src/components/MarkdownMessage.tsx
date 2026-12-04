@@ -152,7 +152,7 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({
   onShowToast,
 }) => {
   return (
-    <div className="text-[15px] leading-[1.75] text-zinc-800 dark:text-zinc-200 break-words">
+    <div className="relay-markdown leading-[1.75] text-zinc-800 dark:text-zinc-200 break-words">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         urlTransform={safeUrlTransform}

@@ -379,6 +379,13 @@ export interface ReplyReceiptTarget {
   turnEndSeq: number;
 }
 
+export interface MessageQuote {
+  messageId: string;
+  role: 'user' | 'assistant';
+  author: string;
+  content: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -397,6 +404,9 @@ export interface ChatMessage {
   elapsedMs?: number;
   streaming?: boolean;
   commandUsed?: string;
+  quote?: MessageQuote;
+  /** Local feedback; never presented as server-acknowledged feedback. */
+  feedback?: 'like' | 'dislike';
 }
 
 export interface RemoteSessionSummary {

@@ -79,7 +79,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
   const totalVisible = visibleReminders.length + visibleBriefings.length;
 
   return (
-    <div className="mx-auto w-full max-w-[680px] px-4 pt-3 pb-28 sm:px-6 lg:pt-7 lg:pb-14 space-y-4">
+    <div className="relay-feeds-view mx-auto w-full max-w-[680px] px-4 pt-3 pb-28 sm:px-6 lg:pt-7 lg:pb-14 space-y-4">
       {/* Muse Header — tap circular AI avatar for in-place voice */}
       <MuseAvatarHeader
         agentProfile={agentProfile}
@@ -261,7 +261,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                 <div className="my-3 border-t border-black/[0.06] dark:border-white/10" />
 
                 {/* Report Body */}
-                <p className="text-[13.5px] leading-relaxed text-[var(--relay-text-muted)] line-clamp-3">
+                <p className="relay-reading text-[13.5px] leading-relaxed text-[var(--relay-text-muted)] line-clamp-3">
                   {brief.summary}
                 </p>
 
@@ -284,7 +284,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
                 onClick={() => setReadingBrief(null)}
-                className="fixed inset-0 z-[100] flex items-end justify-center bg-black/40 p-3 pb-safe backdrop-blur-xs sm:items-center"
+                className="fixed inset-0 z-[100] flex items-center justify-center bg-black/45 p-5"
               >
                 <motion.div
                   initial={{ y: 24, opacity: 0 }}

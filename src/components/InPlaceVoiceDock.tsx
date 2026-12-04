@@ -2,6 +2,7 @@ import React from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Loader2, X } from 'lucide-react';
 import { ArrowUp, ArrowUpRight, Trash } from './AppIcons';
+import { visibleAssistantText } from '../services/messagePresentation';
 
 interface InPlaceVoiceDockProps {
   listening: boolean;
@@ -36,6 +37,7 @@ export const InPlaceVoiceDock: React.FC<InPlaceVoiceDockProps> = ({
   onOpenChat,
 }) => {
   const activeVoice = listening || transcribing;
+  const displayedReply = visibleAssistantText(miniReply?.reply || '');
 
   return (
     <div className="pointer-events-none fixed inset-x-0 bottom-[74px] z-40 px-4 lg:bottom-6 lg:left-[276px]">
@@ -56,8 +58,8 @@ export const InPlaceVoiceDock: React.FC<InPlaceVoiceDockProps> = ({
                     “{miniReply.prompt}”
                   </div>
                   <div className="line-clamp-3 text-[13px] leading-relaxed text-[var(--relay-text)]">
-                    {miniReply.reply ? (
-                      miniReply.reply
+                    {displayedReply ? (
+                      displayedReply
                     ) : (
                       <span className="inline-flex items-center gap-1.5 text-[var(--relay-text-muted)]">
                         <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-500" />

@@ -1,6 +1,7 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import '../index.css';
+import '../approved-ui.css';
 import { installPreviewStorage } from './sampleData';
 import { PreviewBridge } from './previewBridge';
 import { PAGES } from './model';

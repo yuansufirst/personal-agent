@@ -80,7 +80,7 @@ export const Feed3DIcon: React.FC<Feed3DIconProps> = ({
   return (
     <span
       style={{ width: size, height: size }}
-      className={`relative flex shrink-0 items-center justify-center overflow-hidden rounded-xl bg-white dark:bg-zinc-100/95 ${className}`}
+      className={`relay-feed-icon relative flex shrink-0 items-center justify-center overflow-hidden rounded-xl ${className}`}
     >
       <img
         src={entry.src}
