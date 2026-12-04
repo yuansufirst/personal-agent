@@ -74,6 +74,7 @@ import { ConnectionSheet } from './components/ConnectionSheet';
 import { SettingsModal } from './components/SettingsModal';
 import { HarnessQuestionPanel } from './components/HarnessQuestionPanel';
 import { DshQuestionClient, type QuestionChannelState } from './services/dshQuestions';
+import { configureFinance } from './services/finance';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAComponents';
 import {
   ArrowsClockwise,
@@ -259,6 +260,10 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
   const [config, setConfig] = useState<ConnectionConfig>(() =>
     loadFromStorage(STORAGE_KEYS.config, DEFAULT_CONNECTION_CONFIG)
   );
+  useEffect(() => {
+    // The native financial outbox has no relationship to the selected chat session.
+    void configureFinance({ serverUrl: config.mode === 'dsh-bridge' ? config.serverUrl : '' }).catch(() => undefined);
+  }, [config.mode, config.serverUrl]);
 
   const [sessions, setSessions] = useState<SessionRecord[]>(() => {
     const savedRaw = loadFromStorage<SessionRecord[]>(STORAGE_KEYS.sessions, []);
@@ -2601,8 +2606,6 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
             onTapAvatar={handleTapAvatarInPlace}
             initialSubTab={spaceSubTab}
             onOpenLibrarySection={handleSelectLibraryPopover}
-            financeGoals={goals.filter(goal => goal.category === 'finance')}
-            onOpenFinanceGoals={() => setActiveTab('goals')}
             deviceContextConfig={deviceContextConfig}
             nodes={nodes}
             macros={QUICK_MACROS}

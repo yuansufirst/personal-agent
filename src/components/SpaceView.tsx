@@ -18,11 +18,11 @@ import type {
   DeviceContextConfig,
   MeshFileItem,
   MeshNode,
-  GoalItem,
   QuickMacro,
 } from '../types/relay';
 import { LibraryHome, type LibrarySection } from './LibraryHome';
 import { DeviceHubView } from './DeviceHubView';
+import { FinanceView } from './FinanceView';
 import { MuseAvatarHeader } from './MuseAvatarHeader';
 import {
   ArrowUpRight,
@@ -43,8 +43,6 @@ interface SpaceViewProps {
   onTapAvatar?: () => void;
   initialSubTab?: 'home' | 'finance' | 'device' | 'environment' | 'library';
   onOpenLibrarySection: (section: LibrarySection) => void;
-  financeGoals: GoalItem[];
-  onOpenFinanceGoals: () => void;
   deviceContextConfig: DeviceContextConfig;
   nodes: MeshNode[];
   macros: QuickMacro[];
@@ -78,8 +76,6 @@ export const SpaceView: React.FC<SpaceViewProps> = ({
   onTapAvatar,
   initialSubTab = 'home',
   onOpenLibrarySection,
-  financeGoals,
-  onOpenFinanceGoals,
   deviceContextConfig,
   nodes,
   macros,
@@ -132,7 +128,7 @@ export const SpaceView: React.FC<SpaceViewProps> = ({
       />
 
       {subTab === 'home' && <LibraryHome onSelect={onOpenLibrarySection}/>}
-      {subTab === 'finance' && <section className="muse-card p-5 space-y-4"><h1 className="text-xl font-semibold">财务</h1>{financeGoals.length ? financeGoals.map(goal => <article key={goal.id}><h2 className="font-semibold">{goal.title}</h2><p className="relay-reading">{goal.notes}</p></article>) : <p className="relay-reading text-[var(--relay-text-muted)]">暂无财务目标</p>}<button type="button" onClick={onOpenFinanceGoals} className="relay-text-action">在 Goals 中管理</button></section>}
+      {subTab === 'finance' && <FinanceView onShowToast={onShowToast}/>}
       {subTab !== 'home' && subTab !== 'finance' && <>
       {/* Symbol-Led Sub-Tab Switcher */}
       <div className="flex items-center justify-center">

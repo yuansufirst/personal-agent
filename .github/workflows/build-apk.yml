@@ -40,6 +40,7 @@ jobs:
           npm run test:voice
           npm run test:questions
           npm run test:sessions
+          npm run test:finance
           CAPACITOR_BUILD=1 VITE_BASE=/ npm run build
           npx cap sync android
 
@@ -48,7 +49,7 @@ jobs:
         run: |
           chmod +x gradlew
           set +e
-          ./gradlew clean assembleDebug > ../build.log 2>&1
+          ./gradlew clean testDebugUnitTest assembleDebug > ../build.log 2>&1
           rc=$?
           tail -80 ../build.log || true
           if [ $rc -ne 0 ]; then exit $rc; fi

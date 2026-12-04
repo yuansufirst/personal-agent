@@ -27,6 +27,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(DshSocketPlugin.class);
         registerPlugin(NativeSpeechPlugin.class);
         registerPlugin(DeviceBridgePlugin.class);
+        registerPlugin(FinanceBridgePlugin.class);
         super.onCreate(savedInstanceState);
 
         startKeepAliveService();

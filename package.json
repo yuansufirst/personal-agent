@@ -21,6 +21,7 @@
     "test:voice": "tsx --test tests/voiceInput.test.ts",
     "test:questions": "tsx --test tests/dshQuestions.test.ts",
     "test:sessions": "tsx --test tests/dshSessionSelection.test.ts",
+    "test:finance": "tsx --test tests/finance.test.ts tests/financeServer.test.ts",
     "cap:sync": "CAPACITOR_BUILD=1 VITE_BASE=/ vite build && npx cap sync android"
   },
   "dependencies": {

@@ -21,6 +21,7 @@ import org.json.JSONObject;
  * so the user can review or share them with their self-hosted cloud Agent on demand.
  */
 public class RelayNotificationListenerService extends NotificationListenerService {
+    private static final java.util.concurrent.ExecutorService FINANCE_EXECUTOR = java.util.concurrent.Executors.newSingleThreadExecutor();
     private static final String PREFS_NAME = "relay_device_bridge_prefs";
     private static final String KEY_NOTIFICATIONS = "captured_notifications_v1";
     private static final int MAX_ITEMS = 50;
@@ -53,6 +54,15 @@ public class RelayNotificationListenerService extends NotificationListenerServic
         long postTime = sbn.getPostTime() > 0 ? sbn.getPostTime() : System.currentTimeMillis();
 
         saveNotification(this, pkg, appName, title, body, subText, postTime, notification.category);
+        // The ledger and upload queue run natively even when the WebView is asleep.
+        final Context appContext = getApplicationContext();
+        final String noticeKey = sbn.getKey();
+        final long paymentTime = notification.when > 0 && Math.abs(notification.when-postTime)<86400000L ? notification.when : postTime;
+        FINANCE_EXECUTOR.execute(() -> {
+            try {
+                if (FinanceLedger.get(appContext).capture(pkg,appName,title,body,noticeKey,paymentTime)) FinanceUploadService.schedule(appContext);
+            } catch (Exception ignored) { /* A finance failure must not break the system notification listener. */ }
+        });
     }
 
     private static String charSeqToString(CharSequence cs) {
@@ -109,6 +119,7 @@ public class RelayNotificationListenerService extends NotificationListenerServic
             entry.put("subText", subText);
             entry.put("timestamp", timestamp);
             entry.put("category", category != null ? category : "");
+            entry.put("financeCandidate", FinanceNotificationParser.isFinanceNotice(packageName,appName,title,text));
 
             JSONArray next = new JSONArray();
             next.put(entry);

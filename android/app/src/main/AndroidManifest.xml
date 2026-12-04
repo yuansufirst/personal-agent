@@ -61,6 +61,8 @@
             android:exported="false"
             android:foregroundServiceType="dataSync"
             android:stopWithTask="false" />
+
+        <service android:name=".FinanceUploadService" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="true" />
     </application>
 
     <!-- Permissions -->

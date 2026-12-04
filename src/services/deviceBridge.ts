@@ -1,4 +1,5 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
+import { isFinanceNotification } from './finance';
 import type {
   DeviceActionItem,
   DeviceCapabilityKey,
@@ -62,6 +63,7 @@ export interface DeviceSmsItem {
 }
 
 export interface DeviceNotificationItem {
+  financeCandidate?: boolean;
   id: string;
   packageName: string;
   appName: string;
@@ -764,7 +766,8 @@ export async function buildAutoContextHeader(
 
     if (ctxConfig.autoAttachNotifications && perms?.notifications) {
       try {
-        const { notifications } = await getDeviceNotifications(8);
+        const response = await getDeviceNotifications(20);
+        const notifications = response.notifications.filter(notice => !isFinanceNotification(notice));
         if (notifications.length > 0) {
           const lines = notifications
             .slice(0, 6)
@@ -827,12 +830,13 @@ export async function captureCapabilityContext(
       };
     }
     case 'notifications': {
-      const { enabled, notifications } = await getDeviceNotifications(20);
+      const { enabled, notifications: allNotifications } = await getDeviceNotifications(20);
+      const notifications = allNotifications.filter(notice => !isFinanceNotification(notice));
       if (!enabled) {
         throw new Error('尚未开启系统「通知使用权」，请先在空间 → 手机接入中授权');
       }
       if (notifications.length === 0) {
-        return { title: '系统通知', text: '[手机通知] 近期暂无捕获到的第三方应用通知。' };
+        return { title: '系统通知', text: '[手机通知] 暂无可分享的普通通知。支付通知由本地财务模块单独处理。' };
       }
       const lines = notifications.map(
         (n) =>
