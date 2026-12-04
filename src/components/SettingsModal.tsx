@@ -5,6 +5,8 @@ import {
   Check,
   ChevronRight,
   Link2,
+  Loader2,
+  MessagesSquare,
   Moon,
   Smartphone,
   Sun,
@@ -18,6 +20,9 @@ interface SettingsModalProps {
   profile: AgentProfile;
   darkMode: boolean;
   config: ConnectionConfig;
+  sessionId: string;
+  sessionBusy: boolean;
+  onBindSession: (id: string) => Promise<boolean>;
   onClose: () => void;
   onUpdateProfile: (next: AgentProfile) => void;
   onToggleDarkMode: (dark: boolean) => void;
@@ -60,6 +65,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   profile,
   darkMode,
   config,
+  sessionId,
+  sessionBusy,
+  onBindSession,
   onClose,
   onUpdateProfile,
   onToggleDarkMode,
@@ -70,11 +78,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [nameDraft, setNameDraft] = useState(profile.name);
   const [subtitleDraft, setSubtitleDraft] = useState(profile.subtitle);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [sessionDraft, setSessionDraft] = useState('');
+  const [switchingSession, setSwitchingSession] = useState(false);
 
   React.useEffect(() => {
     if (open) {
       setNameDraft(profile.name);
       setSubtitleDraft(profile.subtitle);
+      setSessionDraft('');
     }
   }, [open, profile.name, profile.subtitle]);
 
@@ -263,6 +274,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
 
               {/* Channel & Device Capability Cards */}
+              <form className="muse-card space-y-3 p-4" onSubmit={async (event) => {
+                event.preventDefault();
+                if (switchingSession || sessionBusy || !sessionDraft.trim()) return;
+                setSwitchingSession(true);
+                try { if (await onBindSession(sessionDraft)) onClose(); }
+                finally { setSwitchingSession(false); }
+              }}>
+                <label htmlFor="settings-session-id" className="flex items-center gap-2 text-sm font-semibold"><MessagesSquare className="h-5 w-5"/>选择会话</label>
+                {sessionId && <div className="break-all text-xs text-[var(--relay-text-muted)]">当前：{sessionId}</div>}
+                <div className="flex gap-2">
+                  <input id="settings-session-id" value={sessionDraft} onChange={event=>setSessionDraft(event.target.value)} placeholder="粘贴 Session ID" autoCapitalize="none" autoCorrect="off" spellCheck={false} disabled={switchingSession || config.mode !== 'dsh-bridge'} className="min-w-0 flex-1 rounded-xl bg-[var(--relay-bg)] px-3 py-2.5 text-sm outline-none"/>
+                  <button type="submit" disabled={sessionBusy || switchingSession || !sessionDraft.trim() || config.mode !== 'dsh-bridge'} className="rounded-xl bg-zinc-800 px-4 text-sm text-white disabled:opacity-40">{switchingSession ? <Loader2 className="h-4 w-4 animate-spin"/> : '切换'}</button>
+                </div>
+                {config.mode !== 'dsh-bridge' ? <p className="text-xs text-[var(--relay-text-muted)]">先在下方配置云端 Agent 通道。</p> : sessionBusy ? <p className="text-xs text-[var(--relay-text-muted)]">当前任务结束或停止后可切换会话。</p> : null}
+              </form>
               <button
                 type="button"
                 onClick={() => {

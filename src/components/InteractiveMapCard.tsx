@@ -19,6 +19,7 @@ import type { MapCardItem } from '../types/relay';
 interface InteractiveMapCardProps {
   item: MapCardItem;
   onAskAboutMap?: (item: MapCardItem) => void;
+  preview?: boolean;
 }
 
 /**
@@ -111,10 +112,12 @@ function createPinIcon(kind: 'destination' | 'origin' | 'stop'): L.DivIcon {
 export const InteractiveMapCard: React.FC<InteractiveMapCardProps> = ({
   item,
   onAskAboutMap,
+  preview = false,
 }) => {
   const mapElRef = useRef<HTMLDivElement | null>(null);
   const mapInstanceRef = useRef<L.Map | null>(null);
   const [expandedMap, setExpandedMap] = useState(false);
+  const [tilesFailed, setTilesFailed] = useState(false);
 
   const dest = useMemo(
     () => toAmapLatLng(item.lat, item.lng, item.coordSystem),
@@ -151,21 +154,32 @@ export const InteractiveMapCard: React.FC<InteractiveMapCardProps> = ({
       center: dest,
       zoom: item.zoom || 14,
       zoomControl: false,
-      attributionControl: false,
-      dragging: true,
+      attributionControl: true,
+      dragging: !preview,
+      touchZoom: !preview,
+      doubleClickZoom: !preview,
+      boxZoom: !preview,
+      keyboard: !preview,
       scrollWheelZoom: false,
     });
     mapInstanceRef.current = map;
 
     // Amap (高德地图) crisp Chinese street tiles (GCJ-02 native, no API key needed)
-    L.tileLayer(
+    setTilesFailed(false);
+    map.attributionControl.setPrefix(false);
+    const tiles = L.tileLayer(
       'https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=2&style=8&x={x}&y={y}&z={z}',
       {
         subdomains: ['1', '2', '3', '4'],
         maxZoom: 18,
         minZoom: 3,
+        attribution: '© 高德地图',
       }
     ).addTo(map);
+    let tileLoaded = false;
+    tiles.on('tileload', () => { tileLoaded = true; setTilesFailed(false); });
+    tiles.on('tileerror', () => { if (!tileLoaded) setTilesFailed(true); });
+    const tooltip = (text: string) => { const label = document.createElement('span'); label.textContent = text; return label; };
 
     const boundsPoints: L.LatLngExpression[] = [dest];
 
@@ -199,24 +213,24 @@ export const InteractiveMapCard: React.FC<InteractiveMapCardProps> = ({
     }
 
     if (origin && item.origin) {
-      L.marker(origin, { icon: createPinIcon('origin') })
+      L.marker(origin, { icon: createPinIcon('origin'), interactive: !preview, keyboard: !preview })
         .addTo(map)
-        .bindTooltip(item.origin.label, { direction: 'top', offset: [0, -8] });
+        .bindTooltip(tooltip(item.origin.label), { permanent: preview, direction: 'top', offset: [0, -8] });
     }
 
     for (const wp of waypoints) {
       boundsPoints.push(wp.pos);
-      L.marker(wp.pos, { icon: createPinIcon('stop') })
+      L.marker(wp.pos, { icon: createPinIcon('stop'), interactive: !preview, keyboard: !preview })
         .addTo(map)
-        .bindTooltip(wp.note ? `${wp.label} · ${wp.note}` : wp.label, {
+        .bindTooltip(tooltip(wp.note ? `${wp.label} · ${wp.note}` : wp.label), {
           direction: 'top',
           offset: [0, -6],
         });
     }
 
-    L.marker(dest, { icon: createPinIcon('destination') })
+    L.marker(dest, { icon: createPinIcon('destination'), interactive: !preview, keyboard: !preview })
       .addTo(map)
-      .bindTooltip(item.title, { direction: 'top', offset: [0, -10] });
+      .bindTooltip(tooltip(item.title), { permanent: preview, direction: 'top', offset: [0, -10] });
 
     if (boundsPoints.length >= 2) {
       map.fitBounds(L.latLngBounds(boundsPoints), {
@@ -234,7 +248,7 @@ export const InteractiveMapCard: React.FC<InteractiveMapCardProps> = ({
       map.remove();
       mapInstanceRef.current = null;
     };
-  }, [dest, origin, waypoints, item.polyline, item.zoom, item.title, item.origin, item.coordSystem]);
+  }, [dest, origin, waypoints, item.polyline, item.zoom, item.title, item.origin, item.coordSystem, preview]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -260,6 +274,12 @@ export const InteractiveMapCard: React.FC<InteractiveMapCardProps> = ({
         : item.travelMode === 'cycling'
           ? '骑行'
           : '公交地铁';
+
+  if (preview) return <div className="relay-map-preview" aria-label={`地图预览：${item.title}`}>
+    <div ref={mapElRef} className="relay-amap-container h-[164px] w-full"/>
+    {(item.distanceText || item.durationText) && <span className="relay-map-preview-metrics"><ModeIcon size={15}/>{[item.durationText,item.distanceText].filter(Boolean).join(' · ')}</span>}
+    {tilesFailed && <span className="relay-map-preview-error">底图暂时不可用 · 点开查看地点详情</span>}
+  </div>;
 
   return (
     <div

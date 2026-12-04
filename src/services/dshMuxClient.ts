@@ -197,7 +197,7 @@ function createTimedAbortController(
  * Automatically discovers whether the host mounts unary routes at `/api/remote/<endpoint>`
  * or `/api/<endpoint>`, and handles both plain `{ args }` and `{ type: "client-request", ... }`.
  */
-async function callDshHttpUnary(
+export async function callDshHttpUnary(
   config: ConnectionConfig,
   endpoint: string,
   args: Record<string, unknown>,
@@ -2092,12 +2092,14 @@ export async function fetchDshSessionState(
  */
 export async function loadDshSessionHistory(
   config: ConnectionConfig,
-  sessionId: string
+  sessionId: string,
+  requireSnapshot = false
 ): Promise<ChatMessage[]> {
   const cleanId = sessionId.trim();
   if (!cleanId) return [];
 
   const wsUrl = buildDshWsUrl(config.serverUrl, config.wsEndpoint);
+  let receivedSnapshot = false;
   if (wsUrl) {
     const fromWs = await new Promise<ChatMessage[]>((resolve) => {
       let done = false;
@@ -2146,11 +2148,12 @@ export async function loadDshSessionHistory(
           },
           {
             onItem: (item) => {
+              if (item && typeof item === 'object' && ['snapshot', 'opening', 'init'].includes(String((item as Record<string, unknown>).type || (item as Record<string, unknown>).kind))) receivedSnapshot = true;
               const msgs = [
                 ...extractMessagesFromFollowRecords(item, config.serverUrl, cleanId),
                 ...extractHistoryMessagesFromSnapshot(item, config.serverUrl, cleanId),
               ];
-              if (msgs.length > 0) {
+              if (msgs.length > 0 || receivedSnapshot) {
                 collected = mergeHistoryLists(collected, msgs);
                 window.clearTimeout(settleDebounce);
                 settleDebounce = window.setTimeout(finish, 450);
@@ -2169,7 +2172,7 @@ export async function loadDshSessionHistory(
       ws.onclose = finish;
     });
 
-    if (fromWs.length > 0) return fromWs;
+    if (fromWs.length > 0 || receivedSnapshot) return fromWs;
   }
 
   const httpCandidates: Array<{ endpoint: string; body: Record<string, unknown> }> = [
@@ -2193,6 +2196,7 @@ export async function loadDshSessionHistory(
     }
   }
 
+  if (requireSnapshot) throw new Error('未能载入该会话，请检查 Session ID 和连接；当前会话保持不变');
   return [];
 }
 
@@ -2373,7 +2377,7 @@ export interface StreamDshOptions {
   attachments?: ChatAttachment[];
   sessionIdOverride?: string;
   existingHistory?: ChatMessage[];
-  onSessionResolved?: (sessionId: string) => void;
+  onSessionResolved?: (sessionId: string) => void | Promise<void>;
   /** Explicit Stop action; ordinary subscription aborts must not cancel cloud work. */
   onStopReady?: (stop: () => Promise<void>) => void;
 }
@@ -3736,7 +3740,8 @@ export function streamDshMuxReply(
         if (settled || signal?.aborted) return;
         resolvedSessionId = sessionId;
         receiptTracker = new ReplyCompletionTracker(config.serverUrl, sessionId);
-        options?.onSessionResolved?.(sessionId);
+        await options?.onSessionResolved?.(sessionId);
+        if (settled || signal?.aborted) return;
 
         // Step 2: Upload binary/image/arbitrary attachments BEFORE opening WS follow
         const uploadedEntries: UploadedAttachmentEntry[] = [];

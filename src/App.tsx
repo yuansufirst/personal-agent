@@ -72,6 +72,8 @@ import {
 } from './components/LibraryFloatingPopover';
 import { ConnectionSheet } from './components/ConnectionSheet';
 import { SettingsModal } from './components/SettingsModal';
+import { HarnessQuestionPanel } from './components/HarnessQuestionPanel';
+import { DshQuestionClient, type QuestionChannelState } from './services/dshQuestions';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAComponents';
 import {
   ArrowsClockwise,
@@ -337,6 +339,9 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [libraryPopoverOpen, setLibraryPopoverOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [questionState, setQuestionState] = useState<QuestionChannelState>({ status: 'connecting', questions: [] });
+  const questionClientRef = useRef<DshQuestionClient | null>(null);
+  const questionSessionRef = useRef('');
   const [connectionOpen, setConnectionOpen] = useState(false);
   const [selectedBriefing, setSelectedBriefing] = useState<BriefingItem | null>(null);
   const [previewFile, setPreviewFile] = useState<MeshFileItem | null>(null);
@@ -449,6 +454,19 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
   }, [sessions, activeSessionId]);
 
   const messages = activeSession.messages;
+  const questionSessionId = activeSession.remoteSessionId || (activeSession.source === 'remote' ? activeSession.id : '');
+  questionSessionRef.current = questionSessionId;
+  useEffect(() => {
+    if (config.mode !== 'dsh-bridge' || !config.serverUrl.trim()) return;
+    const client = new DshQuestionClient(config, setQuestionState);
+    questionClientRef.current = client;
+    client.setSession(questionSessionRef.current);
+    client.start();
+    const resume = () => { if (document.visibilityState === 'visible') client.refresh(); };
+    document.addEventListener('visibilitychange', resume);
+    return () => { document.removeEventListener('visibilitychange', resume); client.close(); questionClientRef.current = null; };
+  }, [config.mode, config.serverUrl, config.wsEndpoint, config.workspace]);
+  useEffect(() => { questionClientRef.current?.setSession(questionSessionId); }, [questionSessionId]);
 
   const filteredSidebarSessions = useMemo(() => {
     const q = sidebarSearch.trim().toLowerCase();
@@ -1259,10 +1277,15 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
     void resumeCatchUpRef.current();
   }, [isStreaming]);
 
-  const handleBindSessionId = async (remoteSessionId: string) => {
+  const handleBindSessionId = async (remoteSessionId: string, connectionConfig: ConnectionConfig = config) => {
     const clean = remoteSessionId.trim();
     if (!clean) return false;
-    if (isStreaming || stoppingSessionId) {
+    if (clean.length > 512 || /\s/.test(clean)) { showToast('请只粘贴一个 Session ID'); return false; }
+    if (connectionConfig.mode !== 'dsh-bridge' || !connectionConfig.serverUrl.trim()) {
+      showToast('请先在设置中连接云端 Agent');
+      return false;
+    }
+    if (isStreaming || stoppingSessionId || isLoadingHistory) {
       showToast('请先停止当前回复，再接入其他会话');
       return false;
     }
@@ -1275,32 +1298,17 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
     }
 
     const created = createEmptySession(clean);
-    setSessions((prev) => [created, ...prev]);
-    setActiveSessionId(created.id);
-    setActiveTab('chat');
-    setDrawerOpen(false);
-    showToast(`已接入会话 ${clean.slice(0, 8)}`);
-
-    if (config.mode === 'dsh-bridge') {
+    if (connectionConfig.mode === 'dsh-bridge') {
       setIsLoadingHistory(true);
       try {
-        const hist = await loadDshSessionHistory(config, clean);
+        const hist = await loadDshSessionHistory(connectionConfig, clean, true);
         ingestCardsFromRemoteHistory(hist, clean);
-        setSessions((prev) =>
-          prev.map((s) =>
-            s.id === created.id
-              ? {
-                  ...s,
-                  messages: hist,
-                  historyLoaded: true,
-                  title:
-                    stripAutoInjectedHeaders(
-                      hist.find((m) => m.role === 'user')?.content ?? ''
-                    ).slice(0, 22) || created.title,
-                }
-              : s
-          )
-        );
+        setSessions(prev => [{ ...created, messages: hist, historyLoaded: true,
+          title: stripAutoInjectedHeaders(hist.find(m => m.role === 'user')?.content || '').slice(0, 22) || created.title }, ...prev]);
+        setActiveSessionId(created.id);
+        setActiveTab('chat');
+        setDrawerOpen(false);
+        showToast(`已接入会话 ${clean.slice(0, 8)}`);
       } catch (error) {
         showToast(error instanceof Error ? error.message : '载入会话失败，请检查连接后重试');
         return false;
@@ -1544,8 +1552,10 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
           attachments,
           sessionIdOverride: currentRemoteId || '',
           onStopReady: (stop) => { turnControl.stop = stop; },
-          onSessionResolved: (resolvedRemoteId) => {
+          onSessionResolved: async (resolvedRemoteId) => {
             resolvedRemoteSessionId = resolvedRemoteId;
+            questionClientRef.current?.setSession(resolvedRemoteId);
+            await questionClientRef.current?.ready();
             setSessions((prev) =>
               prev.map((s) =>
                 s.id === currentSessionId
@@ -2698,11 +2708,26 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
       </div>
 
       {/* Unified Sidebar Settings Modal (Avatar/Name, Theme, Connection) */}
+      {config.mode === 'dsh-bridge' && <HarnessQuestionPanel state={questionState} serverUrl={config.serverUrl} streaming={isStreaming || Boolean(liveFollowingSessionId)}
+        onHold={key => questionClientRef.current?.hold(key)}
+        onAnswer={async (key, answers) => {
+          if (!questionClientRef.current) throw new Error('选择卡片连接未就绪');
+          try { await questionClientRef.current.answer(key, answers); }
+          catch (error) { showToast(error instanceof Error ? error.message : '回答提交失败，正在重连'); throw error; }
+          void resumeCatchUpRef.current();
+        }}
+        onDismiss={async key => {
+          if (!questionClientRef.current) throw new Error('选择卡片连接未就绪');
+          await questionClientRef.current.dismiss(key);
+        }} />}
       <SettingsModal
         open={settingsOpen}
         profile={agentProfile}
         darkMode={darkMode}
         config={config}
+        sessionId={activeSession.remoteSessionId || (activeSession.source === 'remote' ? activeSession.id : '')}
+        sessionBusy={isStreaming || isLoadingHistory || Boolean(stoppingSessionId)}
+        onBindSession={handleBindSessionId}
         onClose={() => setSettingsOpen(false)}
         onUpdateProfile={setAgentProfile}
         onToggleDarkMode={setDarkMode}
@@ -2723,8 +2748,8 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
         onSave={(next) => {
           resetDshSession(config);
           setConfig(next);
-          if (next.sessionId?.trim()) {
-            void handleBindSessionId(next.sessionId.trim());
+          if (next.mode === 'dsh-bridge' && next.sessionId?.trim()) {
+            void handleBindSessionId(next.sessionId.trim(), next);
           }
           showToast(
             next.mode === 'sandbox'
