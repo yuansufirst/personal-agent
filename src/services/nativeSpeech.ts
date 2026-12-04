@@ -44,7 +44,7 @@ export async function startVoiceRecognition(
   },
   options?: StartVoiceOptions
 ): Promise<SpeechSessionHandle | null> {
-  // 0) 首选：自己录音（原生 AudioRecord 优先）+ 服务器 SenseVoice 转写。
+  // 0) 首选：自己录音（APK 原生 MediaRecorder）+ 服务器 SenseVoice 转写。
   // 部分国产 ROM 的系统语音服务即使授权了也会回「缺少麦克风权限」，
   // 自己录音不依赖它，权限拿得到就能用。
   if (options?.serverUrl) {
@@ -56,8 +56,13 @@ export async function startVoiceRecognition(
         onBusyChange: options.onBusyChange,
       });
       if (session) return session;
-    } catch {
-      // 录音起不来（没权限/被占用）就继续走系统识别的老路
+    } catch (error) {
+      callbacks.onStateChange(false);
+      options.onBusyChange?.(false);
+      callbacks.onError(
+        error instanceof Error ? error.message : '麦克风启动失败，请重试'
+      );
+      return null;
     }
   }
 

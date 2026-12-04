@@ -18,6 +18,7 @@
     "test:studio": "tsx --test tests/studioModel.test.ts",
     "test:sync": "tsx --test tests/appSync.test.ts",
     "test:presentation": "tsx --test tests/messagePresentation.test.ts",
+    "test:voice": "tsx --test tests/voiceInput.test.ts",
     "cap:sync": "CAPACITOR_BUILD=1 VITE_BASE=/ vite build && npx cap sync android"
   },
   "dependencies": {

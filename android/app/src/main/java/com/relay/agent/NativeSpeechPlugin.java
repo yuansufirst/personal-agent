@@ -75,7 +75,7 @@ public class NativeSpeechPlugin extends Plugin {
                 startRecognitionInternal(call);
             }
         } else {
-            call.reject("未授予麦克风权限，请在系统设置中允许 Relay 使用麦克风");
+            call.reject("未授予麦克风权限，请在系统设置中允许 Relay 使用麦克风", "AUDIO_PERMISSION_DENIED");
         }
     }
 
@@ -96,35 +96,51 @@ public class NativeSpeechPlugin extends Plugin {
 
     private void startAacRecording(PluginCall call) {
         mainHandler.post(() -> {
+            Exception lastError = null;
             try {
+                destroyRecognizerLocked();
                 stopRecordingInternal();
-                File dir = getContext().getCacheDir();
-                recordFile = new File(dir, "relay-voice-" + System.currentTimeMillis() + ".m4a");
-                mediaRecorder = new MediaRecorder();
-                mediaRecorder.setAudioSource(MediaRecorder.AudioSource.MIC);
-                mediaRecorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
-                mediaRecorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
-                mediaRecorder.setAudioChannels(1);
-                mediaRecorder.setAudioEncodingBitRate(24000);
-                try {
-                    mediaRecorder.setAudioSamplingRate(16000);
-                } catch (Exception ignored) {
-                    mediaRecorder.setAudioSamplingRate(44100);
+                // Some devices accept setAudioSamplingRate(16000), but reject
+                // it later in prepare()/start(). Retry the complete recorder,
+                // including a device-default rate, instead of system speech.
+                for (int source : new int[] { MediaRecorder.AudioSource.MIC, MediaRecorder.AudioSource.VOICE_RECOGNITION }) {
+                    for (int rate : new int[] { 16000, 44100, 0 }) {
+                        try {
+                            recordFile = new File(getContext().getCacheDir(), "relay-voice-" + System.nanoTime() + ".m4a");
+                            mediaRecorder = new MediaRecorder();
+                            mediaRecorder.setAudioSource(source);
+                            mediaRecorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+                            mediaRecorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
+                            mediaRecorder.setAudioChannels(1);
+                            if (rate > 0) {
+                                mediaRecorder.setAudioEncodingBitRate(24000);
+                                mediaRecorder.setAudioSamplingRate(rate);
+                            }
+                            mediaRecorder.setOutputFile(recordFile.getAbsolutePath());
+                            mediaRecorder.prepare();
+                            mediaRecorder.start();
+                            mediaRecorderStopped = false;
+                            recording = true;
+                            recordStartedAt = System.currentTimeMillis();
+                            startAmplitudePolling();
+                            JSObject res = new JSObject();
+                            res.put("started", true);
+                            res.put("format", "aac");
+                            call.resolve(res);
+                            return;
+                        } catch (SecurityException e) {
+                            throw e;
+                        } catch (Exception e) {
+                            lastError = e;
+                            stopRecordingInternal();
+                        }
+                    }
                 }
-                mediaRecorder.setOutputFile(recordFile.getAbsolutePath());
-                mediaRecorder.prepare();
-                mediaRecorder.start();
-                mediaRecorderStopped = false;
-                recording = true;
-                recordStartedAt = System.currentTimeMillis();
-                startAmplitudePolling();
-                JSObject res = new JSObject();
-                res.put("started", true);
-                res.put("format", "aac");
-                call.resolve(res);
+                throw lastError != null ? lastError : new IllegalStateException("没有可用的录音配置");
             } catch (Exception e) {
                 stopRecordingInternal();
-                call.reject("录音启动失败：" + e.getMessage());
+                call.reject("录音启动失败：" + e.getMessage()
+                    + "（请检查系统麦克风总开关，以及是否被通话或其他应用占用）", "AUDIO_CAPTURE_FAILED");
             }
         });
     }
@@ -475,7 +491,9 @@ public class NativeSpeechPlugin extends Plugin {
             case SpeechRecognizer.ERROR_AUDIO:
                 return "音频录制失败，请确认麦克风未被其他应用占用";
             case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS:
-                return "缺少麦克风权限，请在系统设置中允许 Relay 访问麦克风";
+                return getPermissionState("audio") == PermissionState.GRANTED
+                    ? "麦克风已授权，但系统语音识别服务拒绝访问；请配置云端服务器后使用录音转写"
+                    : "缺少麦克风权限，请在系统设置中允许 Relay 访问麦克风";
             case SpeechRecognizer.ERROR_NETWORK:
             case SpeechRecognizer.ERROR_NETWORK_TIMEOUT:
                 return "系统语音引擎需要联网，请检查网络或改用输入法语音输入";
@@ -489,7 +507,10 @@ public class NativeSpeechPlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
-        mainHandler.post(this::destroyRecognizerLocked);
+        mainHandler.post(() -> {
+            destroyRecognizerLocked();
+            stopRecordingInternal();
+        });
         super.handleOnDestroy();
     }
 }

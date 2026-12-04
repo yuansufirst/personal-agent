@@ -1,5 +1,5 @@
 /**
- * 语音输入：自己录音（原生 AudioRecord 优先，网页 getUserMedia 兜底），
+ * 语音输入：APK 使用原生录音，网页使用 getUserMedia，
  * 把 16kHz 单声道 PCM 发给服务器的 /api/transcribe（SenseVoice）转文字。
  *
  * 为什么不走系统 SpeechRecognizer：部分国产 ROM（小米 HyperOS 等）即使已授予
@@ -95,9 +95,12 @@ export function pcmToBase64(pcm: Int16Array): string {
   return btoa(binary);
 }
 
-/** 原生录音（APK 内 AudioRecord，权限拿到了就一定能录）。 */
+/** APK 内使用原生 MediaRecorder，不经 WebView 的录音授权层。 */
 async function startNativeCapture(onAutoStop: () => void): Promise<CaptureSource | null> {
-  if (!Capacitor.isNativePlatform() || !Capacitor.isPluginAvailable('NativeSpeech')) return null;
+  if (!Capacitor.isNativePlatform()) return null;
+  if (!Capacitor.isPluginAvailable('NativeSpeech')) {
+    throw new Error('安装包中的原生录音组件不可用，请更新安装包后重试');
+  }
   const handles: PluginListenerHandle[] = [];
   try {
     handles.push(
@@ -106,9 +109,11 @@ async function startNativeCapture(onAutoStop: () => void): Promise<CaptureSource
       })
     );
     await NativeSpeech.startRecording();
-  } catch {
+  } catch (error) {
     for (const handle of handles) void handle.remove();
-    return null;
+    // In an APK the native recorder owns microphone permission. Do not hide
+    // its failure behind WebView / system speech permission errors.
+    throw error;
   }
   return {
     stop: async () => {
@@ -256,7 +261,7 @@ function warmUpTranscribe(serverUrl: string): void {
 
 /**
  * 启动「本地录音 + 服务器转写」的语音输入。
- * 返回 null 表示这台设备录不了音（没权限 / 不支持），调用方可以退回系统识别。
+ * 返回 null 表示网页不支持录音；启动失败保留原始错误，避免误报系统识别权限。
  */
 export async function startServerVoiceInput(
   serverUrl: string,
@@ -267,12 +272,7 @@ export async function startServerVoiceInput(
 
   warmUpTranscribe(serverUrl);
 
-  let source: CaptureSource | null = null;
-  try {
-    source = await startNativeCapture(triggerAutoStop);
-  } catch {
-    source = null;
-  }
+  let source = await startNativeCapture(triggerAutoStop);
   if (!source) {
     try {
       source = await startWebCapture(triggerAutoStop);

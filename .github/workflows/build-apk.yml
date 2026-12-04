@@ -33,7 +33,11 @@ jobs:
         run: npm install --legacy-peer-deps --no-audit --no-fund
 
       - name: Build web bundle & sync Capacitor Android
+        # Keep the microphone permission/fallback regression covered in APK builds.
+        # Native compilation below validates the recorder implementation too.
         run: |
+          npm run lint
+          npm run test:voice
           CAPACITOR_BUILD=1 VITE_BASE=/ npm run build
           npx cap sync android
 
