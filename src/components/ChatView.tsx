@@ -56,6 +56,9 @@ import { MuseAvatarHeader } from './MuseAvatarHeader';
 import { MessageActions } from './MessageActions';
 import { ChatCardPreview } from './ChatCardPreview';
 import { visibleAssistantText } from '../services/messagePresentation';
+import { chatMessagePresentation } from '../services/chatConnection';
+import { CenteredDialog } from './CenteredDialog';
+import { OfflineIndicator } from './PWAComponents';
 import { resolveAvatarSrc } from '../services/avatarPresets';
 import { startVoiceRecognition, type SpeechSessionHandle } from '../services/nativeSpeech';
 import { captureCapabilityContext } from '../services/deviceBridge';
@@ -86,6 +89,7 @@ interface ChatViewProps {
   onStopStreaming: () => void;
   onNewSession: () => void;
   onOpenSettings: () => void;
+  onRecoverConnection?: () => Promise<void>;
   onOpenDrawer?: () => void;
   onToggleSaveBriefing: (item: BriefingItem) => void;
   onOpenBriefing: (item: BriefingItem) => void;
@@ -263,6 +267,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onNewSession,
   onOpenDrawer,
   onOpenSettings,
+  onRecoverConnection,
   onToggleSaveBriefing,
   onOpenBriefing,
   onAskAboutBriefing,
@@ -677,6 +682,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   };
 
+  const [connectionDetail,setConnectionDetail] = useState('');
+  const [recoveringConnection,setRecoveringConnection] = useState(false);
   const isVoiceMode = listening || transcribing;
   const hasDraftToSend = input.trim().length > 0 || attachments.length > 0;
 
@@ -728,6 +735,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
           />
         </div>
       </header>
+      <OfflineIndicator/>
 
       {/* Editorial Message Stream */}
       <div
@@ -757,7 +765,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
           ) : (
             messages.map((msg) => {
               const isUser = msg.role === 'user';
-              const displayedContent = isUser ? msg.content : visibleAssistantText(msg.content);
+              const presentation = chatMessagePresentation(msg);
+              const displayedContent = isUser ? presentation.content : visibleAssistantText(presentation.content);
               return (
                 <motion.div
                   key={msg.id}
@@ -829,6 +838,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
                             ))}
                           </div>
                         )}
+                        {presentation.connectionError && <div className="relay-chat-connection-notice" role="status"><span>{displayedContent ? '连接中断，已保留收到的内容' : '暂时没连上'}</span><div>
+                          {onRecoverConnection && <button type="button" disabled={recoveringConnection || isStreaming} onClick={async()=>{setRecoveringConnection(true);try{await onRecoverConnection();}catch{onShowToast('暂时无法恢复连接，请稍后重试');}finally{setRecoveringConnection(false);}}}>{recoveringConnection?'正在连接…':'恢复连接'}</button>}
+                          <button type="button" onClick={()=>setConnectionDetail(presentation.connectionError!)}>详情</button>
+                        </div></div>}
                         {msg.streaming && !displayedContent && !msg.cards?.length && <span className="relay-reply-waiting" role="status">正在回复…</span>}
                         {msg.feedback && <span className="relay-message-feedback" aria-label={msg.feedback==='like'?'已赞同':'已评价为不赞同'}>{msg.feedback==='like'?<ThumbsUp/>:<ThumbsDown/>}</span>}
                       </div>
@@ -844,6 +857,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       </div>
 
       {/* Muse Floating Bottom Composer Dock */}
+      {connectionDetail && <CenteredDialog title="连接详情" onClose={()=>setConnectionDetail('')}><p className="relay-connection-detail">{connectionDetail}</p><button type="button" className="relay-text-action" onClick={()=>{setConnectionDetail('');onOpenSettings();}}>连接设置</button></CenteredDialog>}
       <div ref={composerDockRef} className="chat-composer-dock shrink-0 px-4 pt-2 pb-2 sm:px-6">
         <div className="relative mx-auto max-w-[740px]">
           {/* Floating Jump-to-Bottom Button when user scrolled up */}

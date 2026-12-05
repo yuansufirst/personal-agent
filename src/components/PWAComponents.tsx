@@ -103,10 +103,10 @@ export const OfflineIndicator: React.FC = () => {
   if (isOnline) return null;
 
   return (
-    <div className="fixed bottom-20 left-4 right-4 z-50 mx-auto flex max-w-md items-center justify-between gap-3 rounded-xl border border-amber-300/60 bg-amber-50 px-4 py-2.5 text-xs font-medium text-amber-900 dark:border-amber-700/60 dark:bg-amber-950/90 dark:text-amber-100 lg:bottom-6 lg:left-6 lg:right-auto">
-      <div className="flex items-center gap-2">
+    <div className="relay-offline-notice" role="status">
+      <div>
         <WifiOff className="h-4 w-4 shrink-0" />
-        <span>当前处于离线状态 · 正在展示本地缓存数据</span>
+        <span>暂时离线，已保留本机内容</span>
       </div>
     </div>
   );

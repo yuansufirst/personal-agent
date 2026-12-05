@@ -396,6 +396,8 @@ export interface ChatMessage {
   /** Committed session log sequence of the last event that produced this message. */
   seq?: number;
   replyReceipt?: ReplyReceiptTarget;
+  /** Local transport failure; kept outside assistant prose and Agent instructions. */
+  connectionError?: string;
   attachments?: ChatAttachment[];
   cards?: InteractiveCard[];
   syncPayloads?: AgentAppSyncPayload[];

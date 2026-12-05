@@ -42,6 +42,8 @@ import type {
   TabKey,
 } from './types/relay';
 import { quotedPrompt } from './services/messagePresentation';
+import { replyConnectionFailure } from './services/chatConnection';
+import { NavigationMenu, PrimaryNavigation, type SpaceDestination } from './components/AppNavigation';
 import type { LibrarySection } from './components/LibraryHome';
 import { streamAgentReply } from './services/agentClient';
 import { buildFiveCardsShowcase } from './services/cardProtocol';
@@ -66,25 +68,15 @@ import { ResearchView } from './components/ResearchView';
 import { ResearchLabView } from './components/ResearchLabView';
 import { HealthView } from './components/HealthView';
 import { InPlaceVoiceDock } from './components/InPlaceVoiceDock';
-import {
-  LibraryFloatingPopover,
-  type LibraryPopoverDestination,
-} from './components/LibraryFloatingPopover';
+import type { LibraryPopoverDestination } from './components/LibraryFloatingPopover';
 import { ConnectionSheet } from './components/ConnectionSheet';
 import { SettingsModal } from './components/SettingsModal';
 import { HarnessQuestionPanel } from './components/HarnessQuestionPanel';
 import { DshQuestionClient, type QuestionChannelState } from './services/dshQuestions';
 import { configureFinance } from './services/finance';
-import { OfflineIndicator, PWAInstallButton } from './components/PWAComponents';
+import { PWAInstallButton } from './components/PWAComponents';
 import {
   ArrowsClockwise,
-  NavChatIcon,
-  NavFeedsIcon,
-  NavGoalsIcon,
-  NavHealthIcon,
-  NavLabIcon,
-  NavLibraryIcon,
-  NavSettingsIcon,
   Plus,
   Trash,
 } from './components/AppIcons';
@@ -1587,15 +1579,10 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
       }
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
-        const message = err instanceof Error ? err.message : '请求失败，请检查服务器连接';
         updateSessionMessages(currentSessionId, (prev) =>
           prev.map((m) =>
             m.id === assistantId
-              ? {
-                  ...m,
-                  content: `连接云端 Agent 遇到问题：${message}`,
-                  streaming: false,
-                }
+              ? replyConnectionFailure(m, err)
               : m
           )
         );
@@ -2307,140 +2294,19 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
     showToast('已展示全部 5 种交互卡片');
   };
 
-  const activeGoalsCount = goals.filter((g) => g.status === 'active').length;
-
-  const activeFeedsCount =
-    briefings.length + reminders.filter((r) => !r.completed).length;
-
-  const sidebarNavItems: {
-    key: TabKey;
-    label: string;
-    Icon: React.FC<{ className?: string; active?: boolean }>;
-    badge?: number;
-  }[] = [
-    { key: 'chat', label: 'Main chat', Icon: NavChatIcon },
-    { key: 'research', label: 'Feeds', Icon: NavFeedsIcon, badge: activeFeedsCount },
-    { key: 'goals', label: 'Goals', Icon: NavGoalsIcon, badge: activeGoalsCount },
-    { key: 'lab', label: 'Research', Icon: NavLabIcon },
-    { key: 'health', label: 'Health', Icon: NavHealthIcon },
-    { key: 'space', label: 'Library', Icon: NavLibraryIcon },
-  ];
-
-  // Exact 4-icon bottom capsule bar matching all 5 Muse screens: Chat / Feeds / Goals / Library
-  const mobileBottomItems: {
-    key: TabKey;
-    label: string;
-    Icon: React.FC<{ className?: string; active?: boolean }>;
-  }[] = [
-    { key: 'chat', label: 'Main chat', Icon: NavChatIcon },
-    { key: 'research', label: 'Feeds', Icon: NavFeedsIcon },
-    { key: 'goals', label: 'Goals', Icon: NavGoalsIcon },
-    { key: 'space', label: 'Library', Icon: NavLibraryIcon },
-  ];
-
-  // Muse Sidebar/Drawer
+  const navigatePage = (tab: TabKey, section?: SpaceDestination) => {
+    if (tab === 'space' && section) setSpaceSubTab(section);
+    setActiveTab(tab);
+    setLibraryPopoverOpen(false);
+    setDrawerOpen(false);
+  };
   const renderSidebarContent = (isDrawer: boolean) => (
-    <div className="flex h-full flex-col gap-3 p-3.5">
-      {/* Card 1: Name of AI Header Card */}
-      <div className="flex items-center justify-between gap-2 rounded-[22px] border border-black/[0.08] bg-white px-3.5 py-3 shadow-xs dark:border-white/10 dark:bg-zinc-900">
-        <button
-          type="button"
-          onClick={() => {
-            if (isDrawer) setDrawerOpen(false);
-            setSettingsOpen(true);
-          }}
-          className="flex min-w-0 flex-1 items-center gap-2.5 text-left transition-opacity hover:opacity-80"
-        >
-          <img
-            src={avatarSrc}
-            alt={agentProfile.name}
-            className="relay-agent-avatar h-9 w-9 shrink-0 rounded-full object-cover ring-1 ring-black/[0.08] dark:ring-white/15"
-          />
-          <div className="min-w-0">
-            <div className="truncate text-[15px] font-semibold tracking-tight text-[var(--relay-text)]">
-              {agentProfile.name}
-            </div>
-          </div>
-        </button>
-
-        <div className="flex items-center gap-1 shrink-0">
-          {isDrawer && (
-            <button
-              type="button"
-              onClick={() => setDrawerOpen(false)}
-              aria-label="关闭"
-              className="flex h-8 w-8 items-center justify-center rounded-full text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* Card 2: Grouped Navigation Card (Monochrome) */}
-      <nav className="overflow-hidden rounded-[22px] border border-black/[0.08] bg-white shadow-xs divide-y divide-black/[0.06] dark:border-white/10 dark:bg-zinc-900 dark:divide-white/10">
-        {sidebarNavItems.map(({ key, label, Icon, badge }) => {
-          const isLibrary = key === 'space';
-          const active = isLibrary
-            ? libraryPopoverOpen || activeTab === 'space'
-            : activeTab === key;
-          return (
-            <button
-              key={key}
-              type="button"
-              onClick={() => {
-                if (isLibrary) {
-                  if (isDrawer) setDrawerOpen(false);
-                  setSpaceSubTab('home'); setActiveTab('space'); setLibraryPopoverOpen(false);
-                } else {
-                  setLibraryPopoverOpen(false);
-                  setActiveTab(key);
-                  if (isDrawer) setDrawerOpen(false);
-                }
-              }}
-              className={`flex min-h-[46px] w-full items-center justify-between gap-2.5 px-3.5 py-2.5 text-left transition-colors ${
-                active
-                  ? 'bg-zinc-100/90 text-zinc-950 dark:bg-zinc-800 dark:text-white'
-                  : 'text-[var(--relay-text-muted)] hover:bg-zinc-50 hover:text-[var(--relay-text)] dark:hover:bg-zinc-800/50'
-              }`}
-            >
-              <span className="flex min-w-0 items-center gap-3">
-                <Icon className="h-[19px] w-[19px] shrink-0" active={active} />
-                <span className="truncate text-[14px] font-medium">{label}</span>
-              </span>
-              {badge !== undefined && badge > 0 && (
-                <span className="font-mono-tabular text-[11px] text-[var(--relay-text-faint)]">
-                  {badge}
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </nav>
-
-      <div className="flex-1" />
-
-      {/* Bottom Dock: Circular Settings Gear Button */}
-      <div className="flex items-center justify-between gap-2 pt-0.5">
-        <button
-          type="button"
-          onClick={() => {
-            if (isDrawer) setDrawerOpen(false);
-            setSettingsOpen(true);
-          }}
-          aria-label="设置"
-          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-black/[0.08] bg-white shadow-xs transition-colors hover:bg-zinc-50 active:scale-95 dark:border-white/10 dark:bg-zinc-900"
-        >
-          <NavSettingsIcon className="h-[20px] w-[20px]" />
-        </button>
-
-        <div className="flex-1 min-w-0">
-          <PWAInstallButton />
-        </div>
-      </div>
-    </div>
+    <NavigationMenu activeTab={activeTab} activeSection={spaceSubTab} onNavigate={navigatePage}
+      name={agentProfile.name} avatar={avatarSrc}
+      onSettings={() => { setDrawerOpen(false); setSettingsOpen(true); }}
+      onClose={isDrawer ? () => setDrawerOpen(false) : undefined}
+      footer={<PWAInstallButton compact/>}/>
   );
-
   const isInPlaceVoiceActive = inPlaceListening || inPlaceTranscribing;
 
   return (
@@ -2467,6 +2333,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
               exit={{ x: '-100%', opacity: 0.8 }}
               transition={{ type: 'spring', stiffness: 380, damping: 36 }}
               onClick={(e) => e.stopPropagation()}
+              role="dialog" aria-modal="true" aria-label="主菜单"
               className="h-full w-[82vw] max-w-[310px] overflow-hidden bg-[var(--relay-bg)]"
             >
               {renderSidebarContent(true)}
@@ -2501,6 +2368,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
             onStopStreaming={handleStopStreaming}
             onNewSession={handleNewSession}
             onOpenSettings={() => setSettingsOpen(true)}
+            onRecoverConnection={async () => { await resumeCatchUpRef.current(); }}
             onOpenDrawer={() => setDrawerOpen(true)}
             onToggleSaveBriefing={handleToggleSaveBriefing}
             onOpenBriefing={(item) => {
@@ -2684,40 +2552,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
 
       {/* Mobile Floating 4-Icon Muse Capsule Navigation Bar (Crisp Monochrome) */}
       <div className="relay-mobile-nav-dock shrink-0 px-4 pt-1 lg:hidden">
-        <nav
-          aria-label="主导航"
-          className="relay-bottom-nav mx-auto grid h-[56px] max-w-[440px] grid-cols-4 items-center px-2"
-        >
-          {mobileBottomItems.map(({ key, label, Icon }) => {
-            const isLibraryBtn = key === 'space';
-            const active = isLibraryBtn
-              ? libraryPopoverOpen ||
-                activeTab === 'space' ||
-                activeTab === 'health' ||
-                activeTab === 'lab'
-              : !libraryPopoverOpen && activeTab === key;
-            return (
-              <motion.button
-                key={key}
-                type="button"
-                whileTap={{ scale: 0.92 }}
-                onClick={() => {
-                  if (isLibraryBtn) {
-                    setSpaceSubTab('home'); setActiveTab('space'); setLibraryPopoverOpen(false);
-                  } else {
-                    setLibraryPopoverOpen(false);
-                    setActiveTab(key);
-                  }
-                }}
-                aria-label={label}
-                title={label}
-                className="relative flex h-[44px] items-center justify-center rounded-full transition-colors"
-              >
-                <Icon className={`relative z-10 h-7 w-7 ${active ? 'relay-nav-active' : 'relay-nav-inactive'}`} active={active} />
-              </motion.button>
-            );
-          })}
-        </nav>
+        <PrimaryNavigation activeTab={activeTab} onNavigate={navigatePage}/>
       </div>
 
       {/* Unified Sidebar Settings Modal (Avatar/Name, Theme, Connection) */}
@@ -2775,7 +2610,6 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
       />
 
       {/* Offline Status Toast */}
-      <OfflineIndicator />
 
       {/* Sensitive Data Confirmation Dialog (ONLY triggered for payment/password/OTP/sensitive content) */}
       <AnimatePresence>

@@ -88,22 +88,25 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
         onTapAvatar={onTapAvatar}
       />
 
+      <h1 className="relay-updates-title">动态</h1>
+
       {/* Minimal Monochrome Filter Strip */}
-      <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+      <div className="relay-updates-filters" aria-label="动态分类">
         {(
           [
-            { key: 'all', label: '全部', count: activeReminders.length + briefings.length },
-            { key: 'reports', label: '汇报', count: briefings.length },
-            { key: 'reminders', label: '提醒', count: activeReminders.length },
-            { key: 'saved', label: '收藏', count: savedBriefings.length },
-          ] as { key: FeedFilter; label: string; count: number }[]
-        ).map(({ key, label, count }) => {
+            { key: 'all', label: '全部' },
+            { key: 'reports', label: '内容' },
+            { key: 'reminders', label: '提醒' },
+            { key: 'saved', label: '收藏' },
+          ] as { key: FeedFilter; label: string }[]
+        ).map(({ key, label }) => {
           const active = filter === key;
           return (
             <button
               key={key}
               type="button"
               onClick={() => setFilter(key)}
+              aria-pressed={active}
               className={`inline-flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-full px-3.5 text-xs font-medium transition-colors whitespace-nowrap ${
                 active
                   ? 'bg-zinc-950 text-white dark:bg-zinc-100 dark:text-zinc-950'
@@ -111,9 +114,6 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
               }`}
             >
               <span>{label}</span>
-              {count > 0 && (
-                <span className="font-mono-tabular text-[11px] opacity-65">{count}</span>
-              )}
             </button>
           );
         })}
@@ -134,7 +134,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
         <div className="muse-card flex flex-col items-center justify-center rounded-[26px] py-16 text-center px-6">
           <Feed3DIcon kind="news" size={52} />
           <p className="mt-4 text-sm text-[var(--relay-text-muted)]">
-            {filter === 'saved' ? '暂无收藏' : filter === 'reports' ? '暂无汇报' : filter === 'reminders' ? '暂无提醒' : '暂无动态'}
+            {filter === 'saved' ? '暂无收藏' : filter === 'reports' ? '暂无内容' : filter === 'reminders' ? '暂无提醒' : '暂无动态'}
           </p>
         </div>
       ) : (

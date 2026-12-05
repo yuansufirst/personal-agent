@@ -15,6 +15,7 @@
     "test:messages": "tsx --test tests/dshMessages.test.ts",
     "test:stop": "tsx --test tests/dshStop.test.ts",
     "test:receipts": "tsx --test tests/deliveryReceipts.test.ts",
+    "test:connection": "tsx --test tests/chatConnection.test.ts",
     "test:studio": "tsx --test tests/studioModel.test.ts",
     "test:sync": "tsx --test tests/appSync.test.ts",
     "test:presentation": "tsx --test tests/messagePresentation.test.ts",

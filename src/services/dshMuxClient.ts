@@ -1890,6 +1890,7 @@ function mergeChatMessage(existing: ChatMessage, incoming: ChatMessage): ChatMes
     turnId: incoming.turnId ?? existing.turnId,
     seq: incoming.seq ?? existing.seq,
     replyReceipt: incoming.replyReceipt ?? existing.replyReceipt,
+    connectionError: incoming.replyReceipt ? undefined : incoming.connectionError ?? existing.connectionError,
   };
 }
 
