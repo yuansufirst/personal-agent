@@ -3,7 +3,7 @@ import test, { mock } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { DeliveryReceiptQueue, ReplyCompletionTracker, type DeliveryAck } from '../src/services/deliveryReceipts';
 import {
-  extractMessagesFromFollowRecords, followDshSessionLive, mergeHistoryLists, sendDshDeliveryAck, streamDshMuxReply,
+  extractMessagesFromFollowRecords, followDshSessionLive, loadDshSessionHistory, mergeHistoryLists, sendDshDeliveryAck, streamDshMuxReply,
 } from '../src/services/dshMuxClient';
 import type { AgentReplyChunk } from '../src/services/agentClient';
 import type { ChatMessage, ConnectionConfig } from '../src/types/relay';
@@ -147,6 +147,69 @@ test('identical reply text in different turns gets distinct receipts', async (t)
   await queue.flush();
   assert.equal(sent.length, 2);
   assert.notEqual(sent[0].receiptId, sent[1].receiptId);
+});
+
+test('a rejected old receipt cannot block a newly received reply during backoff', async (t) => {
+  const storage = new MemoryStorage();
+  const sent: number[] = [];
+  const queue = new DeliveryReceiptQueue(server, storage, async ack => {
+    if (ack.turnId === 2) throw new Error('HTTP 409 stale receipt');
+    sent.push(ack.turnId);
+  }, () => 1000);
+  t.after(() => queue.dispose());
+  queue.enqueue([makeMessage()]);
+  await queue.flush();
+  const latest = extractMessagesFromFollowRecords(snapshot(start(136), reply(2514,136), end('completed',2516,136)), server,'session-test')[0];
+  queue.enqueue([latest]);
+  await queue.flush();
+  assert.deepEqual(sent,[136]);
+  assert.deepEqual(storage.ledger().pending.map((ack: DeliveryAck) => ack.turnId),[2]);
+});
+
+test('a slow old receipt does not hold a new acknowledgement behind its HTTP timeout', async (t) => {
+  let release!: () => void;
+  const slow = new Promise<void>(resolve => { release = resolve; });
+  const sent: number[] = [];
+  const queue = new DeliveryReceiptQueue(server,new MemoryStorage(),async ack => {
+    if (ack.turnId===2) await slow;
+    sent.push(ack.turnId);
+  });
+  t.after(() => { release(); queue.dispose(); });
+  const latest = extractMessagesFromFollowRecords(snapshot(start(136),reply(2514,136),end('completed',2516,136)),server,'session-test')[0];
+  queue.enqueue([makeMessage(),latest]);
+  await setImmediate();
+  assert.deepEqual(sent,[136]);
+  release(); await queue.flush();
+});
+
+test('legacy backoff migrates per receipt without delaying a fresh turn after restart', async (t) => {
+  const storage = new MemoryStorage();
+  const ack: DeliveryAck = { version:1,receiptId:'relay-ack-v1/session-test/10/11',sessionId:'session-test',turnId:2,
+    messageSeq:10,turnEndSeq:11,status:'received',receivedAt:new Date(1000).toISOString(),client:'relay-app' };
+  storage.setItem(`relay_delivery_acks_v1:${encodeURIComponent(server)}`,JSON.stringify({pending:[ack],sent:[],failures:6,retryAt:300000}));
+  const sent: number[] = [];
+  const queue = new DeliveryReceiptQueue(server,storage,async ack => {sent.push(ack.turnId);},()=>2000);
+  t.after(()=>queue.dispose());
+  queue.enqueue([extractMessagesFromFollowRecords(snapshot(start(136),reply(2514,136),end('completed',2516,136)),server,'session-test')[0]]);
+  await queue.flush();
+  assert.deepEqual(sent,[136]);
+  assert.equal(queue.getStatus().pendingCount,1);
+  assert.equal(queue.getStatus().lastConfirmed?.turnId,136);
+});
+
+test('HTTP history recovery retains final sequence evidence for the receipt outbox', async (t) => {
+  const originalWindow=globalThis.window, originalWebSocket=globalThis.WebSocket;
+  class OfflineSocket { constructor() {throw new Error('websocket unavailable');} }
+  Object.assign(globalThis,{window:globalThis,WebSocket:OfflineSocket});
+  t.after(()=>{mock.restoreAll();Object.assign(globalThis,{window:originalWindow,WebSocket:originalWebSocket});});
+  mock.method(globalThis,'fetch',async()=>new Response(JSON.stringify({result:{ok:true,value:snapshot(start(136),reply(2514,136),end('completed',2516,136))}})));
+  const history=await loadDshSessionHistory(config,'session-test');
+  assert.equal(history[0].replyReceipt?.messageSeq,2514);
+  assert.equal(history[0].replyReceipt?.turnEndSeq,2516);
+  const sent:DeliveryAck[]=[];
+  const queue=new DeliveryReceiptQueue(server,new MemoryStorage(),async ack=>{sent.push(ack);});
+  t.after(()=>queue.dispose());queue.enqueue(history);await queue.flush();
+  assert.equal(sent[0].turnId,136);
 });
 
 test('session/ack uses the agreed envelope and requires the matching receipt ID', async (t) => {

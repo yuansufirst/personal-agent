@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import type { AgentProfile, ConnectionConfig } from '../types/relay';
 import { AVATAR_PRESETS, resolveAvatarSrc } from '../services/avatarPresets';
+import type { DeliveryReceiptQueue, DeliveryReceiptStatus } from '../services/deliveryReceipts';
 
 interface SettingsModalProps {
   open: boolean;
@@ -22,6 +23,8 @@ interface SettingsModalProps {
   config: ConnectionConfig;
   sessionId: string;
   sessionBusy: boolean;
+  deliveryReceipts?: DeliveryReceiptQueue | null;
+  onRetryDeliveryReceipts?: () => Promise<void>;
   onBindSession: (id: string) => Promise<boolean>;
   onClose: () => void;
   onUpdateProfile: (next: AgentProfile) => void;
@@ -67,6 +70,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   config,
   sessionId,
   sessionBusy,
+  deliveryReceipts,
+  onRetryDeliveryReceipts,
   onBindSession,
   onClose,
   onUpdateProfile,
@@ -80,6 +85,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [sessionDraft, setSessionDraft] = useState('');
   const [switchingSession, setSwitchingSession] = useState(false);
+  const [receiptStatus, setReceiptStatus] = useState<DeliveryReceiptStatus | null>(null);
+  const [retryingReceipts, setRetryingReceipts] = useState(false);
+  React.useEffect(() => {
+    if (!open) return;
+    const read = () => setReceiptStatus(deliveryReceipts?.getStatus() || null);
+    read(); const timer = window.setInterval(read,1000);
+    return () => window.clearInterval(timer);
+  },[open,deliveryReceipts]);
 
   React.useEffect(() => {
     if (open) {
@@ -274,6 +287,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
 
               {/* Channel & Device Capability Cards */}
+              {config.mode === 'dsh-bridge' && receiptStatus && <section className="muse-card space-y-2 p-4 text-xs" aria-label="消息接收回执">
+                <div className="flex items-center justify-between gap-3"><h3 className="text-sm font-semibold">消息接收回执</h3><button type="button" disabled={retryingReceipts} className="text-[var(--relay-text-muted)] disabled:opacity-40" onClick={async () => {
+                  setRetryingReceipts(true);
+                  try { await onRetryDeliveryReceipts?.(); const next=deliveryReceipts?.getStatus(); setReceiptStatus(next || null); onShowToast(next?.pendingCount ? `仍有 ${next.pendingCount} 条回执待确认，请查看失败原因` : '已完成回执补查'); }
+                  catch { onShowToast('回执补查失败，请检查连接'); }
+                  finally { setRetryingReceipts(false); }
+                }}>{retryingReceipts ? '正在检查…' : '补查并重试'}</button></div>
+                <p className="text-[var(--relay-text-muted)]">服务器已确认 {receiptStatus.confirmedCount} 条 · 待确认 {receiptStatus.pendingCount} 条</p>
+                {receiptStatus.lastConfirmed && <p className="text-[var(--relay-text-muted)]">最近确认：回合 {receiptStatus.lastConfirmed.turnId} · {new Date(receiptStatus.lastConfirmed.at).toLocaleTimeString('zh-CN',{hour12:false})}</p>}
+                {receiptStatus.lastError && <p className="break-all text-[var(--relay-text-muted)]" role="status">{receiptStatus.lastError}</p>}
+              </section>}
               <form className="muse-card space-y-3 p-4" onSubmit={async (event) => {
                 event.preventDefault();
                 if (switchingSession || sessionBusy || !sessionDraft.trim()) return;

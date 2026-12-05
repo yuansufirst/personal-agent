@@ -40,6 +40,7 @@ jobs:
           npm run test:voice
           npm run test:questions
           npm run test:sessions
+          npm run test:receipts
           npm run test:finance
           CAPACITOR_BUILD=1 VITE_BASE=/ npm run build
           npx cap sync android

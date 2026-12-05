@@ -2189,7 +2189,10 @@ export async function loadDshSessionHistory(
   for (const candidate of httpCandidates) {
     try {
       const res = await callDshHttpUnary(config, candidate.endpoint, candidate.body, undefined, 10000);
-      const msgs = extractHistoryMessagesFromSnapshot(res, config.serverUrl, cleanId);
+      const msgs = mergeHistoryLists(
+        extractMessagesFromFollowRecords(res, config.serverUrl, cleanId),
+        extractHistoryMessagesFromSnapshot(res, config.serverUrl, cleanId)
+      );
       if (msgs.length > 0) return msgs;
     } catch {
       // Try next candidate

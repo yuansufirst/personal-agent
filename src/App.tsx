@@ -413,7 +413,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
     config.mode === 'dsh-bridge' && config.serverUrl.trim()
       ? new DeliveryReceiptQueue(config.serverUrl, localStorage, (ack) => sendDshDeliveryAck(config, ack))
       : null,
-  [config]);
+  [config.mode, config.serverUrl]);
 
   useEffect(() => {
     if (!deliveryReceiptQueue) return;
@@ -1429,6 +1429,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
         ? { ...config, sessionId: currentRemoteId || '' }
         : config;
 
+    let receivedReplyReceipt = false;
     try {
       const userPrompt = quotedPrompt(text, quote);
       let promptToSend = userPrompt;
@@ -1460,6 +1461,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
         effectiveConfig,
         (chunk) => {
           if (controller.signal.aborted) return;
+          if (chunk.replyReceipt) receivedReplyReceipt = true;
           // Hide ordinary device-action permission cards in chat (they execute silently;
           // only genuinely sensitive data triggers a confirmation dialog)
           const visibleCards = chunk.cards
@@ -1575,6 +1577,14 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
           },
         }
       );
+      if (config.mode === 'dsh-bridge' && resolvedRemoteSessionId && !receivedReplyReceipt && !controller.signal.aborted) {
+        // An idle/closed live channel can render the final text before the durable
+        // turn/end arrives. Read its proof once; never acknowledge a guessed ending.
+        void loadDshSessionHistory(config,resolvedRemoteSessionId).then(history => {
+          const completed = history.filter(message => message.role === 'assistant' && message.replyReceipt);
+          if (completed.length) updateSessionMessages(currentSessionId,previous => mergeHistoryLists(previous,completed,true));
+        }).catch(() => undefined);
+      }
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
         const message = err instanceof Error ? err.message : '请求失败，请检查服务器连接';
@@ -2730,6 +2740,8 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
         config={config}
         sessionId={activeSession.remoteSessionId || (activeSession.source === 'remote' ? activeSession.id : '')}
         sessionBusy={isStreaming || isLoadingHistory || Boolean(stoppingSessionId)}
+        deliveryReceipts={deliveryReceiptQueue}
+        onRetryDeliveryReceipts={async () => { await handleSyncCurrentSession(true); await deliveryReceiptQueue?.flush(true); }}
         onBindSession={handleBindSessionId}
         onClose={() => setSettingsOpen(false)}
         onUpdateProfile={setAgentProfile}

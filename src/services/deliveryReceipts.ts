@@ -63,18 +63,25 @@ export class ReplyCompletionTracker {
   }
 }
 
+interface ReceiptRetry { failures: number; retryAt: number; error: string }
+export interface DeliveryReceiptStatus {
+  pendingCount: number;
+  confirmedCount: number;
+  lastConfirmed?: { turnId: number; at: string };
+  lastError: string;
+}
 interface OutboxState {
   pending: DeliveryAck[];
   sent: string[];
-  failures: number;
-  retryAt: number;
+  retries: Record<string, ReceiptRetry>;
+  lastConfirmed?: DeliveryReceiptStatus['lastConfirmed'];
 }
 
 /** Durable, idempotent outbox. Sending this receipt never creates a chat turn. */
 export class DeliveryReceiptQueue {
   private state: OutboxState;
   private key: string;
-  private inFlight: Promise<void> | null = null;
+  private inFlight = new Map<string, Promise<void>>();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
   constructor(
@@ -85,7 +92,7 @@ export class DeliveryReceiptQueue {
   ) {
     this.serverUrl = normalizeReceiptServer(serverUrl);
     this.key = `relay_delivery_acks_v1:${encodeURIComponent(this.serverUrl)}`;
-    this.state = { pending: [], sent: [], failures: 0, retryAt: 0 };
+    this.state = { pending: [], sent: [], retries: {} };
     try {
       const saved = JSON.parse(storage.getItem(this.key) || 'null');
       if (saved && Array.isArray(saved.pending) && Array.isArray(saved.sent)) {
@@ -95,9 +102,19 @@ export class DeliveryReceiptQueue {
             sequence(ack.turnEndSeq) && ack.turnEndSeq > ack.messageSeq && ack.receiptId === receiptId(ack) &&
             typeof ack.receivedAt === 'string' && Number.isFinite(Date.parse(ack.receivedAt))),
           sent: saved.sent.filter((id: unknown) => typeof id === 'string').slice(-4000),
-          failures: Number.isSafeInteger(saved.failures) ? Math.max(0, saved.failures) : 0,
-          retryAt: Number.isFinite(saved.retryAt) ? Math.min(saved.retryAt, now() + 300_000) : 0,
+          retries: {},
+          ...(sequence(saved.lastConfirmed?.turnId) && Number.isFinite(Date.parse(saved.lastConfirmed?.at))
+            ? { lastConfirmed: saved.lastConfirmed } : {}),
         };
+        for (const ack of this.state.pending) {
+          // Migrate the old shared backoff to each existing item, never to new replies.
+          const retry = saved.retries?.[ack.receiptId] ?? { failures: saved.failures, retryAt: saved.retryAt };
+          if (retry && Number.isSafeInteger(retry.failures) && retry.failures > 0) {
+            this.state.retries[ack.receiptId] = { failures: Math.min(retry.failures,10),
+              retryAt: Number.isFinite(retry.retryAt) ? Math.min(retry.retryAt,now()+300000) : 0,
+              error: typeof retry.error === 'string' ? retry.error.slice(0,400) : '' };
+          }
+        }
       }
     } catch { /* A malformed ledger must not prevent the App from opening. */ }
   }
@@ -131,28 +148,38 @@ export class DeliveryReceiptQueue {
 
   flush(force = false): Promise<void> {
     if (this.disposed) return Promise.resolve();
-    if (this.inFlight) return this.inFlight;
-    if (force) this.state.retryAt = 0;
-    if (this.state.retryAt > this.now()) { this.schedule(); return Promise.resolve(); }
-    this.inFlight = (async () => {
-      while (!this.disposed && this.state.pending.length > 0) {
-        const ack = this.state.pending[0];
+    if (force) for (const retry of Object.values(this.state.retries)) retry.retryAt = 0;
+    const due = this.state.pending.filter(ack => !this.inFlight.has(ack.receiptId) &&
+      (this.state.retries[ack.receiptId]?.retryAt || 0) <= this.now());
+    // New replies have their own retry clock and a free lane beside stale receipts.
+    // Bounded concurrency also keeps a slow old HTTP request from delaying all ACKs.
+    for (const ack of due.reverse().slice(0,Math.max(0,4-this.inFlight.size))) {
+      const attempt = Promise.resolve().then(async () => {
         try {
           await this.send(ack);
-          this.state.pending.shift();
+          this.state.pending = this.state.pending.filter(item => item.receiptId !== ack.receiptId);
           this.state.sent = [...this.state.sent, ack.receiptId].slice(-4000);
-          this.state.failures = 0;
-          this.state.retryAt = 0;
+          delete this.state.retries[ack.receiptId];
+          this.state.lastConfirmed = { turnId: ack.turnId, at: new Date(this.now()).toISOString() };
           this.persist();
-        } catch {
-          this.state.failures = Math.min(this.state.failures + 1, 10);
-          this.state.retryAt = this.now() + Math.min(300_000, 5000 * 2 ** (this.state.failures - 1));
+        } catch (error) {
+          const failures = Math.min((this.state.retries[ack.receiptId]?.failures || 0)+1,10);
+          this.state.retries[ack.receiptId] = { failures,
+            retryAt: this.now()+Math.min(300000,5000*2**(failures-1)),
+            error: (error instanceof Error ? error.message : '回执发送失败').slice(0,400) };
           try { this.persist(); } catch { /* Retain in memory; backend deduplicates retries. */ }
-          break;
         }
-      }
-    })().finally(() => { this.inFlight = null; this.schedule(); });
-    return this.inFlight;
+      }).finally(() => { this.inFlight.delete(ack.receiptId); this.schedule(); });
+      this.inFlight.set(ack.receiptId,attempt);
+    }
+    this.schedule();
+    return Promise.all([...this.inFlight.values()]).then(() => undefined);
+  }
+
+  getStatus(): DeliveryReceiptStatus {
+    return { pendingCount: this.state.pending.length, confirmedCount: this.state.sent.length,
+      lastConfirmed: this.state.lastConfirmed,
+      lastError: this.state.pending.map(ack => this.state.retries[ack.receiptId]?.error).find(Boolean) || '' };
   }
 
   dispose(): void {
@@ -165,7 +192,10 @@ export class DeliveryReceiptQueue {
   private schedule(): void {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
-    if (this.disposed || this.state.pending.length === 0) return;
-    this.timer = setTimeout(() => { this.timer = null; void this.flush(); }, Math.max(0, this.state.retryAt - this.now()));
+    if (this.disposed || this.inFlight.size >= 4) return;
+    const waiting = this.state.pending.filter(ack => !this.inFlight.has(ack.receiptId));
+    if (!waiting.length) return;
+    const retryAt = Math.min(...waiting.map(ack => this.state.retries[ack.receiptId]?.retryAt || 0));
+    this.timer = setTimeout(() => { this.timer = null; void this.flush(); }, Math.max(0,retryAt-this.now()));
   }
 }
