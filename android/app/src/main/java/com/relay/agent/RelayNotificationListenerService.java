@@ -94,6 +94,13 @@ public class RelayNotificationListenerService extends NotificationListenerServic
         String category
     ) {
         try {
+            importNotificationSources(context);
+            NotificationSourceStore.record(context, packageName, appName);
+        } catch (RuntimeException ignored) {
+            // Source discovery must not interrupt notification caching or finance capture.
+        }
+
+        try {
             SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
             String raw = prefs.getString(KEY_NOTIFICATIONS, "[]");
             JSONArray existing = new JSONArray(raw);
@@ -151,8 +158,19 @@ public class RelayNotificationListenerService extends NotificationListenerServic
     }
 
     public static synchronized void clearCache(Context context) {
+        try {
+            importNotificationSources(context);
+        } catch (RuntimeException ignored) {
+            // Leave the existing clear action available if source storage fails.
+        }
         SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         prefs.edit().putString(KEY_NOTIFICATIONS, "[]").apply();
+    }
+
+    static synchronized void importNotificationSources(Context context) {
+        if (NotificationSourceStore.needsCacheImport(context)) {
+            NotificationSourceStore.importCache(context, getCachedNotifications(context, MAX_ITEMS));
+        }
     }
 
     public static boolean isEnabled(Context context) {

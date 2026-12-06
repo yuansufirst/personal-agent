@@ -74,6 +74,16 @@ export interface DeviceNotificationItem {
   category: string;
 }
 
+interface NotificationSourceSelection {
+  paused: boolean;
+  selectedPackages: string[];
+}
+
+export interface NotificationSourceSettings extends NotificationSourceSelection {
+  notificationAccess: boolean;
+  sources: { packageName: string; appName: string }[];
+}
+
 export interface DeviceLocationSnapshot {
   latitude: number;
   longitude: number;
@@ -137,6 +147,8 @@ interface NativeDeviceBridgePlugin {
     limit?: number;
   }): Promise<{ enabled: boolean; notifications: DeviceNotificationItem[]; count: number }>;
   clearNotifications(): Promise<{ ok: boolean }>;
+  getNotificationSourceSettings(): Promise<NotificationSourceSettings>;
+  saveNotificationSourceSettings(options: NotificationSourceSelection): Promise<NotificationSourceSettings>;
   openNotificationAccessSettings(): Promise<{ opened: boolean }>;
   getLocation(): Promise<DeviceLocationSnapshot>;
   pickFolder(): Promise<{ granted: boolean; uri?: string; folderLabel?: string }>;
@@ -375,6 +387,14 @@ export async function getDeviceNotifications(
 export async function clearDeviceNotifications(): Promise<void> {
   if (!hasNativeDeviceBridge()) return;
   await NativeDeviceBridge.clearNotifications();
+}
+
+export function getNotificationSourceSettings(): Promise<NotificationSourceSettings> {
+  return NativeDeviceBridge.getNotificationSourceSettings();
+}
+
+export function saveNotificationSourceSettings(options: NotificationSourceSelection): Promise<NotificationSourceSettings> {
+  return NativeDeviceBridge.saveNotificationSourceSettings(options);
 }
 
 export async function openDeviceNotificationSettings(): Promise<void> {

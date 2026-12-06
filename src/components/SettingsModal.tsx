@@ -1,6 +1,8 @@
 import React, { useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  ArrowLeft,
+  Bell,
   Camera,
   Check,
   ChevronRight,
@@ -15,6 +17,7 @@ import {
 import type { AgentProfile, ConnectionConfig } from '../types/relay';
 import { AVATAR_PRESETS, resolveAvatarSrc } from '../services/avatarPresets';
 import type { DeliveryReceiptQueue, DeliveryReceiptStatus } from '../services/deliveryReceipts';
+import { NotificationSourceSettings } from './NotificationSourceSettings';
 
 interface SettingsModalProps {
   open: boolean;
@@ -87,6 +90,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [switchingSession, setSwitchingSession] = useState(false);
   const [receiptStatus, setReceiptStatus] = useState<DeliveryReceiptStatus | null>(null);
   const [retryingReceipts, setRetryingReceipts] = useState(false);
+  const [showNotificationSources, setShowNotificationSources] = useState(false);
   React.useEffect(() => {
     if (!open) return;
     const read = () => setReceiptStatus(deliveryReceipts?.getStatus() || null);
@@ -101,6 +105,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setSessionDraft('');
     }
   }, [open, profile.name, profile.subtitle]);
+
+  React.useEffect(() => {
+    if (!open) setShowNotificationSources(false);
+  }, [open]);
 
   const currentAvatarSrc = resolveAvatarSrc(profile);
 
@@ -157,9 +165,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             {/* Clean Header */}
             <div className="flex items-center justify-between border-b border-[var(--relay-tile-border)] px-5 py-3.5">
-              <h2 className="text-[15px] font-semibold tracking-tight text-[var(--relay-text)]">
-                设置
-              </h2>
+              <div className="flex items-center gap-2">
+                {showNotificationSources && <button
+                  type="button"
+                  data-relay-overlay-close
+                  onClick={() => setShowNotificationSources(false)}
+                  aria-label="返回设置"
+                  className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--relay-text-muted)] hover:bg-black/[0.05] dark:hover:bg-white/10"
+                ><ArrowLeft className="h-4 w-4" /></button>}
+                <h2 className="text-[15px] font-semibold tracking-tight text-[var(--relay-text)]">
+                  {showNotificationSources ? '通知感知' : '设置'}
+                </h2>
+              </div>
               <button
                 type="button"
                 onClick={onClose}
@@ -170,7 +187,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto px-4 py-4 space-y-3.5">
+            {showNotificationSources ? <div key="notification-sources" className="flex-1 overflow-y-auto px-4 py-4">
+              <NotificationSourceSettings />
+            </div> : <div key="settings" className="flex-1 overflow-y-auto px-4 py-4 space-y-3.5">
               {/* Profile Card */}
               <section className="muse-card p-4 space-y-3.5">
                 <div className="flex items-center gap-3.5">
@@ -343,6 +362,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
               <button
                 type="button"
+                onClick={() => setShowNotificationSources(true)}
+                className="muse-card flex min-h-[68px] w-full items-center justify-between gap-3 rounded-[15px] px-4 py-3 text-left transition-transform active:scale-[0.98]"
+              >
+                <div className="flex min-w-0 items-center gap-3">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--relay-bg)] text-[var(--relay-text-muted)]">
+                    <Bell aria-hidden="true" className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <div className="text-base font-semibold">通知感知</div>
+                    <div className="text-sm text-[var(--relay-text-muted)]">来源设置</div>
+                  </div>
+                </div>
+                <ChevronRight aria-hidden="true" className="h-4 w-4 shrink-0 text-[var(--relay-text-faint)]" />
+              </button>
+
+              <button
+                type="button"
                 onClick={() => {
                   onClose();
                   onOpenDeviceHub();
@@ -364,7 +400,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
                 <ChevronRight className="h-4 w-4 shrink-0 text-[var(--relay-text-faint)]" />
               </button>
-            </div>
+            </div>}
           </motion.div>
         </motion.div>
       )}

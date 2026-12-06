@@ -738,6 +738,38 @@ public class DeviceBridgePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void getNotificationSourceSettings(PluginCall call) {
+        Context context = getContext();
+        try {
+            RelayNotificationListenerService.importNotificationSources(context);
+            call.resolve(JSObject.fromJSONObject(NotificationSourceStore.read(context)));
+        } catch (Exception e) {
+            call.reject("无法读取通知来源设置", e);
+        }
+    }
+
+    @PluginMethod
+    public void saveNotificationSourceSettings(PluginCall call) {
+        Boolean paused = call.getBoolean("paused");
+        JSArray selectedPackages = call.getArray("selectedPackages");
+        if (paused == null || selectedPackages == null) {
+            call.reject("通知来源设置不完整");
+            return;
+        }
+
+        Context context = getContext();
+        try {
+            RelayNotificationListenerService.importNotificationSources(context);
+            NotificationSourceStore.save(context, paused, selectedPackages);
+            call.resolve(JSObject.fromJSONObject(NotificationSourceStore.read(context)));
+        } catch (IllegalArgumentException e) {
+            call.reject(e.getMessage());
+        } catch (Exception e) {
+            call.reject("无法保存通知来源设置", e);
+        }
+    }
+
+    @PluginMethod
     public void openNotificationAccessSettings(PluginCall call) {
         openNotificationSettingsInternal(call);
     }
