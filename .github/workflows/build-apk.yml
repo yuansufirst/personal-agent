@@ -29,6 +29,9 @@ jobs:
           distribution: temurin
           java-version: 21
 
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Install dependencies
         run: npm install --legacy-peer-deps --no-audit --no-fund
 
@@ -43,6 +46,7 @@ jobs:
           npm run test:receipts
           npm run test:connection
           npm run test:finance
+          npm run test:events
           CAPACITOR_BUILD=1 VITE_BASE=/ npm run build
           npx cap sync android
 

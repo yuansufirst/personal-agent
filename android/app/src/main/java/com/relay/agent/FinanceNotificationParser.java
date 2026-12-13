@@ -21,7 +21,7 @@ public final class FinanceNotificationParser {
     private static final String NUMBER = "([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)";
     private static final String UNIT_OPT = "(?:\\s*(?:元|人民币|CNY|RMB))?";
     private static final String UNIT_REQ = "(?:\\s*(?:元|人民币|CNY|RMB))";
-    private static final String PAREN_NOTE = "(?:\\([^()]{1,16}\\))?";
+    private static final String PAREN_NOTE = "(?:\\([^()]{1,16}\\))";
     private static final String GAP = "(?:成功|完成|人民币|金额|交易|一笔|为|了|共|支出|收入|[:：,，\\s]|" + PAREN_NOTE + ")*";
 
     // Direct verb -> amount (supports commas, parenthesized payment methods like 支出(快捷支付)36.00元)
