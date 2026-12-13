@@ -53,6 +53,7 @@ public class RelayKeepAliveService extends Service {
                 watchExecutor.execute(() -> {
                     boolean running = RelayWatchWorker.tick(self);
                     FinanceUploadService.schedule(self);
+                    EventUploadService.schedule(self);
                     if (running) {
                         acquireWakeLock();
                     } else {

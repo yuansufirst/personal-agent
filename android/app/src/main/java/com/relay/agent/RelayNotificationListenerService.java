@@ -247,7 +247,7 @@ public class RelayNotificationListenerService extends NotificationListenerServic
 
         // Primary durable storage: SQLite NotificationEventStore (14 days / up to 5000 rows)
         try {
-            NotificationEventStore.get(context).recordNotification(
+            boolean queuedForSync = NotificationEventStore.get(context).recordNotification(
                 context,
                 packageName,
                 appName,
@@ -260,6 +260,9 @@ public class RelayNotificationListenerService extends NotificationListenerServic
                 capturedAt,
                 financeCandidate
             );
+            if (queuedForSync) {
+                EventUploadService.triggerImmediateUpload(context);
+            }
         } catch (Exception ignored) {
             // Keep fallback legacy ring buffer below resilient
         }

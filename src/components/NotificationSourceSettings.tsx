@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { App as CapacitorApp } from '@capacitor/app';
-import { ChevronDown, RefreshCw, Search, Trash2 } from 'lucide-react';
+import { ChevronDown, CloudUpload, RefreshCw, Search, Trash2 } from 'lucide-react';
 import {
   clearDeviceNotifications,
+  flushEventSync,
   getNotificationSourceSettings,
   getNotificationStorageSummary,
   hasNativeDeviceBridge,
@@ -22,10 +23,21 @@ function formatCapturedTime(ts: number): string {
   return `${mm}-${dd} ${hh}:${min}`;
 }
 
-function syncStateLabel(state?: string, financeCandidate?: boolean): string {
+function formatAckDelay(occurredAt?: number, ackedAt?: number): string {
+  if (!occurredAt || !ackedAt || ackedAt < occurredAt) return '';
+  const sec = Math.round((ackedAt - occurredAt) / 1000);
+  if (sec < 60) return `${sec}s`;
+  const min = Math.round(sec / 60);
+  return `${min}m`;
+}
+
+function syncStateLabel(state?: string, financeCandidate?: boolean, occurredAt?: number, ackedAt?: number): string {
   if (financeCandidate) return '财务通道';
   if (state === 'pending') return '待同步';
-  if (state === 'acked') return '已同步';
+  if (state === 'acked') {
+    const delay = formatAckDelay(occurredAt, ackedAt);
+    return delay ? `已同步 · ${delay}` : '已同步';
+  }
   if (state === 'rejected') return '同步受阻';
   return '仅本地';
 }
@@ -37,7 +49,7 @@ export function NotificationSourceSettings() {
   const [showRecent, setShowRecent] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [search, setSearch] = useState('');
-  const [pending, setPending] = useState<'read' | 'save' | 'clear' | null>(null);
+  const [pending, setPending] = useState<'read' | 'save' | 'clear' | 'sync' | null>(null);
   const [error, setError] = useState('');
   const busy = useRef(false);
 
@@ -50,7 +62,7 @@ export function NotificationSourceSettings() {
   }, []);
 
   const run = useCallback(async (
-    operation: 'read' | 'save' | 'clear',
+    operation: 'read' | 'save' | 'clear' | 'sync',
     request: () => Promise<SourceSettings>,
   ) => {
     if (busy.current) return;
@@ -66,7 +78,9 @@ export function NotificationSourceSettings() {
           ? '保存失败，请重试。'
           : operation === 'clear'
             ? '清空本地通知失败，请重试。'
-            : '读取通知来源失败，请刷新重试。',
+            : operation === 'sync'
+              ? '上传待同步事件失败，请检查服务器地址与网络。'
+              : '读取通知来源失败，请刷新重试。',
       );
     } finally {
       busy.current = false;
@@ -101,6 +115,15 @@ export function NotificationSourceSettings() {
     setConfirmClear(false);
     void run('clear', async () => {
       await clearDeviceNotifications();
+      return getNotificationSourceSettings();
+    });
+  };
+
+  const handleSyncNow = () => {
+    setConfirmClear(false);
+    void run('sync', async () => {
+      const nextSummary = await flushEventSync((storage?.rejectedCount ?? 0) > 0, 20);
+      setStorage(nextSummary);
       return getNotificationSourceSettings();
     });
   };
@@ -165,9 +188,10 @@ export function NotificationSourceSettings() {
             className="flex min-h-11 min-w-0 flex-1 items-center justify-between gap-2 text-left"
           >
             <div className="min-w-0">
-              <h3 id="notification-storage-heading" className="font-semibold">本地留存</h3>
+              <h3 id="notification-storage-heading" className="font-semibold">本地留存与同步</h3>
               <div className="mt-0.5 text-sm text-[var(--relay-text-muted)] tabular-nums">
-                已存 {storage.totalCount} 条 · 待同步 {storage.pendingCount} 条 · 保留 {storage.retentionDays} 天
+                已存 {storage.totalCount} 条 · 已同步 {storage.ackedCount} · 待同步 {storage.pendingCount}
+                {(storage.rejectedCount ?? 0) > 0 ? ` · 受阻 ${storage.rejectedCount}` : ''}
               </div>
             </div>
             <ChevronDown
@@ -175,18 +199,37 @@ export function NotificationSourceSettings() {
               className={`h-4 w-4 shrink-0 text-[var(--relay-text-muted)] transition-transform duration-150 ${showRecent ? 'rotate-180' : ''}`}
             />
           </button>
-          {storage.totalCount > 0 && (
-            <button
-              type="button"
-              disabled={pending !== null}
-              onClick={handleClearLocal}
-              className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-[15px] px-2.5 text-sm text-[var(--relay-text-muted)] hover:bg-[var(--relay-tile-hover)] disabled:opacity-50 whitespace-nowrap"
-            >
-              <Trash2 aria-hidden="true" className="h-3.5 w-3.5" />
-              <span>{confirmClear ? '确认清空' : '清空'}</span>
-            </button>
-          )}
+          <div className="flex shrink-0 items-center gap-1">
+            {storage.serverConfigured && (storage.pendingCount > 0 || (storage.rejectedCount ?? 0) > 0) && (
+              <button
+                type="button"
+                disabled={pending !== null}
+                onClick={handleSyncNow}
+                className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-[15px] px-2.5 text-sm font-medium text-[var(--accent-primary)] hover:bg-[var(--relay-tile-hover)] disabled:opacity-50 whitespace-nowrap"
+              >
+                <CloudUpload aria-hidden="true" className="h-3.5 w-3.5" />
+                <span>{pending === 'sync' ? '同步中' : '立即同步'}</span>
+              </button>
+            )}
+            {storage.totalCount > 0 && (
+              <button
+                type="button"
+                disabled={pending !== null}
+                onClick={handleClearLocal}
+                className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-[15px] px-2.5 text-sm text-[var(--relay-text-muted)] hover:bg-[var(--relay-tile-hover)] disabled:opacity-50 whitespace-nowrap"
+              >
+                <Trash2 aria-hidden="true" className="h-3.5 w-3.5" />
+                <span>{confirmClear ? '确认清空' : '清空'}</span>
+              </button>
+            )}
+          </div>
         </div>
+
+        {storage.lastError && (
+          <div className="text-xs text-red-700 dark:text-red-400 break-words">
+            最近同步提示：{storage.lastError}
+          </div>
+        )}
 
         {showRecent && (
           storage.recentEvents.length > 0 ? (
@@ -196,7 +239,7 @@ export function NotificationSourceSettings() {
                   <div className="flex items-center justify-between gap-2 text-xs text-[var(--relay-text-muted)] tabular-nums">
                     <span className="truncate font-medium text-[var(--relay-text)]">{item.appName || item.packageName}</span>
                     <span className="shrink-0 whitespace-nowrap">
-                      {formatCapturedTime(item.occurredAt || item.timestamp)} · {syncStateLabel(item.syncState, item.financeCandidate)}
+                      {formatCapturedTime(item.occurredAt || item.timestamp)} · {syncStateLabel(item.syncState, item.financeCandidate, item.occurredAt, item.ackedAt)}
                     </span>
                   </div>
                   <div className="text-sm leading-snug text-[var(--relay-text-muted)] break-words">

@@ -749,6 +749,46 @@ public class DeviceBridgePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void configureEventSync(PluginCall call) {
+        String serverUrl = call.getString("serverUrl");
+        String authToken = call.getString("authToken");
+        try {
+            Context ctx = getContext();
+            NotificationEventStore.get(ctx).configureSync(serverUrl, authToken);
+            if (serverUrl != null && !serverUrl.trim().isEmpty()) {
+                EventUploadService.schedule(ctx);
+            }
+            JSObject out = new JSObject();
+            out.put("ok", true);
+            out.put("serverConfigured", !NotificationEventStore.get(ctx).getServerUrl().isEmpty());
+            call.resolve(out);
+        } catch (IllegalArgumentException e) {
+            call.reject(e.getMessage());
+        } catch (Exception e) {
+            call.reject("无法保存事件同步配置", e);
+        }
+    }
+
+    @PluginMethod
+    public void flushEventSync(PluginCall call) {
+        boolean retryRejected = Boolean.TRUE.equals(call.getBoolean("retryRejected", false));
+        int limit = call.getInt("limit", 20);
+        final Context ctx = getContext().getApplicationContext();
+        ioExecutor.execute(() -> {
+            try {
+                boolean drained = EventUploadService.flushNow(ctx, retryRejected);
+                JSONObject summary = RelayNotificationListenerService.getStorageSummary(ctx, limit);
+                JSObject out = JSObject.fromJSONObject(summary);
+                out.put("ok", true);
+                out.put("drained", drained);
+                call.resolve(out);
+            } catch (Exception e) {
+                call.reject("同步事件失败：" + e.getMessage());
+            }
+        });
+    }
+
+    @PluginMethod
     public void getNotificationSourceSettings(PluginCall call) {
         Context context = getContext();
         try {
@@ -772,6 +812,9 @@ public class DeviceBridgePlugin extends Plugin {
         try {
             RelayNotificationListenerService.importNotificationSources(context);
             NotificationSourceStore.save(context, paused, selectedPackages);
+            if (!paused) {
+                EventUploadService.triggerImmediateUpload(context);
+            }
             call.resolve(JSObject.fromJSONObject(NotificationSourceStore.read(context)));
         } catch (IllegalArgumentException e) {
             call.reject(e.getMessage());

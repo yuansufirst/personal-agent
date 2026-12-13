@@ -58,6 +58,10 @@ final class NotificationSourceStore {
         }
     }
 
+    static synchronized boolean isPaused(Context context) {
+        return prefs(context).getBoolean(KEY_PAUSED, false);
+    }
+
     static synchronized boolean isSelectedForSync(Context context, String packageName) {
         if (packageName == null || packageName.isEmpty()) return false;
         SharedPreferences prefs = prefs(context);

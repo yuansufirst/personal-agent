@@ -76,6 +76,8 @@ export interface DeviceNotificationItem {
   capturedAt?: number;
   enqueuedAt?: number;
   ackedAt?: number;
+  serverReceivedAt?: number;
+  lastError?: string;
   syncState?: 'local' | 'pending' | 'acked' | 'rejected';
   category: string;
 }
@@ -84,9 +86,14 @@ export interface NotificationStorageSummary {
   totalCount: number;
   pendingCount: number;
   ackedCount: number;
+  rejectedCount?: number;
   financeCount: number;
   retentionDays: number;
   maxRows: number;
+  serverConfigured?: boolean;
+  deviceId?: string;
+  lastSyncAt?: number;
+  lastError?: string;
   recentEvents: DeviceNotificationItem[];
 }
 
@@ -164,6 +171,8 @@ interface NativeDeviceBridgePlugin {
   }): Promise<{ enabled: boolean; notifications: DeviceNotificationItem[]; count: number }>;
   clearNotifications(): Promise<{ ok: boolean }>;
   getNotificationStorageSummary(options?: { limit?: number }): Promise<NotificationStorageSummary>;
+  configureEventSync(options: { serverUrl?: string; authToken?: string }): Promise<{ ok: boolean; serverConfigured?: boolean }>;
+  flushEventSync(options?: { retryRejected?: boolean; limit?: number }): Promise<NotificationStorageSummary & { ok: boolean; drained: boolean }>;
   getNotificationSourceSettings(): Promise<NotificationSourceSettings>;
   saveNotificationSourceSettings(options: NotificationSourceSelection): Promise<NotificationSourceSettings>;
   openNotificationAccessSettings(): Promise<{ opened: boolean }>;
@@ -414,13 +423,56 @@ export async function getNotificationStorageSummary(
       totalCount: 0,
       pendingCount: 0,
       ackedCount: 0,
+      rejectedCount: 0,
       financeCount: 0,
       retentionDays: 14,
       maxRows: 5000,
+      serverConfigured: false,
+      deviceId: '',
+      lastSyncAt: 0,
+      lastError: '',
       recentEvents: [],
     };
   }
   return NativeDeviceBridge.getNotificationStorageSummary({ limit });
+}
+
+export async function configureEventSync(options: {
+  serverUrl?: string;
+  authToken?: string;
+}): Promise<void> {
+  if (!hasNativeDeviceBridge()) return;
+  let serverUrl = options.serverUrl;
+  if (serverUrl !== undefined) {
+    const trimmed = serverUrl.trim();
+    if (!trimmed) {
+      serverUrl = '';
+    } else {
+      try {
+        const url = new URL(trimmed);
+        if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+          throw new Error('invalid');
+        }
+        serverUrl = trimmed.replace(/\/+$/, '');
+      } catch {
+        serverUrl = '';
+      }
+    }
+  }
+  await NativeDeviceBridge.configureEventSync({
+    serverUrl,
+    authToken: options.authToken,
+  });
+}
+
+export async function flushEventSync(
+  retryRejected = false,
+  limit = 20
+): Promise<NotificationStorageSummary> {
+  if (!hasNativeDeviceBridge()) {
+    return getNotificationStorageSummary(limit);
+  }
+  return NativeDeviceBridge.flushEventSync({ retryRejected, limit });
 }
 
 export function getNotificationSourceSettings(): Promise<NotificationSourceSettings> {

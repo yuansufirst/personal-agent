@@ -88,6 +88,7 @@ import {
   buildAutoContextHeader,
   cancelLocalDeviceNotification,
   clearNativeWatchTarget,
+  configureEventSync,
   DEFAULT_DEVICE_CONTEXT_CONFIG,
   detectSensitiveContent,
   executeDeviceAction,
@@ -253,9 +254,12 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
     loadFromStorage(STORAGE_KEYS.config, DEFAULT_CONNECTION_CONFIG)
   );
   useEffect(() => {
-    // The native financial outbox has no relationship to the selected chat session.
-    void configureFinance({ serverUrl: config.mode === 'dsh-bridge' ? config.serverUrl : '' }).catch(() => undefined);
-  }, [config.mode, config.serverUrl]);
+    // Native financial & P2 event outboxes run independently of the selected chat session.
+    const nativeServerUrl = config.mode === 'dsh-bridge' ? config.serverUrl : '';
+    const nativeToken = config.mode === 'dsh-bridge' ? config.token : '';
+    void configureFinance({ serverUrl: nativeServerUrl }).catch(() => undefined);
+    void configureEventSync({ serverUrl: nativeServerUrl, authToken: nativeToken }).catch(() => undefined);
+  }, [config.mode, config.serverUrl, config.token]);
 
   const [sessions, setSessions] = useState<SessionRecord[]>(() => {
     const savedRaw = loadFromStorage<SessionRecord[]>(STORAGE_KEYS.sessions, []);
