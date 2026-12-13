@@ -65,13 +65,29 @@ export interface DeviceSmsItem {
 export interface DeviceNotificationItem {
   financeCandidate?: boolean;
   id: string;
+  eventId?: string;
   packageName: string;
   appName: string;
   title: string;
   text: string;
   subText: string;
   timestamp: number;
+  occurredAt?: number;
+  capturedAt?: number;
+  enqueuedAt?: number;
+  ackedAt?: number;
+  syncState?: 'local' | 'pending' | 'acked' | 'rejected';
   category: string;
+}
+
+export interface NotificationStorageSummary {
+  totalCount: number;
+  pendingCount: number;
+  ackedCount: number;
+  financeCount: number;
+  retentionDays: number;
+  maxRows: number;
+  recentEvents: DeviceNotificationItem[];
 }
 
 interface NotificationSourceSelection {
@@ -147,6 +163,7 @@ interface NativeDeviceBridgePlugin {
     limit?: number;
   }): Promise<{ enabled: boolean; notifications: DeviceNotificationItem[]; count: number }>;
   clearNotifications(): Promise<{ ok: boolean }>;
+  getNotificationStorageSummary(options?: { limit?: number }): Promise<NotificationStorageSummary>;
   getNotificationSourceSettings(): Promise<NotificationSourceSettings>;
   saveNotificationSourceSettings(options: NotificationSourceSelection): Promise<NotificationSourceSettings>;
   openNotificationAccessSettings(): Promise<{ opened: boolean }>;
@@ -387,6 +404,23 @@ export async function getDeviceNotifications(
 export async function clearDeviceNotifications(): Promise<void> {
   if (!hasNativeDeviceBridge()) return;
   await NativeDeviceBridge.clearNotifications();
+}
+
+export async function getNotificationStorageSummary(
+  limit = 20
+): Promise<NotificationStorageSummary> {
+  if (!hasNativeDeviceBridge()) {
+    return {
+      totalCount: 0,
+      pendingCount: 0,
+      ackedCount: 0,
+      financeCount: 0,
+      retentionDays: 14,
+      maxRows: 5000,
+      recentEvents: [],
+    };
+  }
+  return NativeDeviceBridge.getNotificationStorageSummary({ limit });
 }
 
 export function getNotificationSourceSettings(): Promise<NotificationSourceSettings> {

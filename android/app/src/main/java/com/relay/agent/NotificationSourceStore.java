@@ -44,16 +44,26 @@ final class NotificationSourceStore {
                 edit.putString(key, appName.isEmpty() ? packageName : appName);
             }
         }
-        edit.putBoolean(KEY_CACHE_IMPORTED, true).apply();
+        edit.putBoolean(KEY_CACHE_IMPORTED, true).commit();
     }
 
-    static void record(Context context, String packageName, String appName) {
+    static synchronized void record(Context context, String packageName, String appName) {
+        if (packageName == null || packageName.isEmpty()) return;
         SharedPreferences prefs = prefs(context);
         String key = SOURCE_PREFIX + packageName;
         String previous = prefs.getString(key, null);
-        if (previous == null || (!appName.equals(packageName) && !appName.equals(previous))) {
-            prefs.edit().putString(key, appName).apply();
+        String label = (appName == null || appName.isEmpty()) ? packageName : appName;
+        if (previous == null || (!label.equals(packageName) && !label.equals(previous))) {
+            prefs.edit().putString(key, label).commit();
         }
+    }
+
+    static synchronized boolean isSelectedForSync(Context context, String packageName) {
+        if (packageName == null || packageName.isEmpty()) return false;
+        SharedPreferences prefs = prefs(context);
+        if (prefs.getBoolean(KEY_PAUSED, false)) return false;
+        Set<String> selected = prefs.getStringSet(KEY_SELECTED, null);
+        return selected != null && selected.contains(packageName);
     }
 
     static synchronized JSONObject read(Context context) throws JSONException {

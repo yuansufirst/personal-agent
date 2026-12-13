@@ -738,6 +738,17 @@ public class DeviceBridgePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void getNotificationStorageSummary(PluginCall call) {
+        int limit = call.getInt("limit", 20);
+        try {
+            JSONObject summary = RelayNotificationListenerService.getStorageSummary(getContext(), limit);
+            call.resolve(JSObject.fromJSONObject(summary));
+        } catch (Exception e) {
+            call.reject("无法读取本地通知留存状态", e);
+        }
+    }
+
+    @PluginMethod
     public void getNotificationSourceSettings(PluginCall call) {
         Context context = getContext();
         try {

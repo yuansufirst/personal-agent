@@ -3,10 +3,21 @@ import { ChevronDown, Settings2, RefreshCw } from 'lucide-react';
 import { CenteredDialog } from './CenteredDialog';
 import { requestDevicePermission } from '../services/deviceBridge';
 import { visibleAssistantText } from '../services/messagePresentation';
-import { configureFinance, emptyFinanceSnapshot, financeChannelTotals, financeDailyTotals, financeMoney, financeTotals, getFinanceSnapshot, hasNativeFinance, localFinanceMonth, refreshFinance, type FinanceSnapshot } from '../services/finance';
+import { configureFinance, emptyFinanceSnapshot, financeChannelTotals, financeDailyTotals, financeDiagnosticLabel, financeMoney, financeTotals, getFinanceSnapshot, hasNativeFinance, localFinanceMonth, refreshFinance, type FinanceSnapshot } from '../services/finance';
 import './finance.css';
 
 const channels = { bank: { label: '银行卡', color: '#b6a8d1' }, wechat: { label: '微信支付', color: '#b5cdbf' }, alipay: { label: '支付宝', color: '#a9bfcd' } };
+function diagChannelLabel(channel: string): string {
+  if (channel === 'bank') return '银行卡/短信';
+  if (channel === 'wechat') return '微信支付';
+  if (channel === 'alipay') return '支付宝';
+  return channel || '未知';
+}
+function formatDiagTime(ts: number): string {
+  if (!ts) return '';
+  const d = new Date(ts);
+  return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
 export function FinanceDashboard({ snapshot, month, onMonthChange, onSettings }: { snapshot: FinanceSnapshot; month: string; onMonthChange: (month: string) => void; onSettings: () => void }) {
   const [direction, setDirection] = useState<'expense' | 'income'>('expense');
   const [selectedDay, setSelectedDay] = useState<number | null>(null);
@@ -42,6 +53,7 @@ export function FinanceView({ onShowToast }: { onShowToast: (message: string) =>
   const [month, setMonth] = useState(localFinanceMonth());
   const [snapshot, setSnapshot] = useState(emptyFinanceSnapshot);
   const [settings, setSettings] = useState(false);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [busy, setBusy] = useState(false);
   const [loadError, setLoadError] = useState('');
   const load = async () => { try { const next = await getFinanceSnapshot(month); setSnapshot(next); setLoadError(''); } catch { setLoadError('本地财务数据暂时无法读取，请稍后重试'); } };
@@ -66,16 +78,49 @@ export function FinanceView({ onShowToast }: { onShowToast: (message: string) =>
   const update = async (patch: { enabled?: boolean; cloudEnabled?: boolean }) => {
     setBusy(true); try { await configureFinance(patch); await load(); } catch (error) { onShowToast(error instanceof Error ? error.message : '财务设置保存失败'); } finally { setBusy(false); }
   };
+  const diagnostics = snapshot.diagnostics ?? [];
   return <>
     <FinanceDashboard snapshot={snapshot} month={month} onMonthChange={setMonth} onSettings={() => setSettings(true)}/>
     {loadError && <p className="finance-error" role="alert">{loadError}</p>}
     {settings && <CenteredDialog title="财务设置" onClose={() => setSettings(false)}><div className="finance-settings">
       {!hasNativeFinance() && <p>通知记账仅在 Android App 中可用。</p>}
-      <label><span>本地通知记账<small>识别通知来源、收支方向和金额</small></span><input type="checkbox" checked={snapshot.enabled} disabled={busy || !hasNativeFinance()} onChange={event => void update({ enabled: event.target.checked })}/></label>
+      <label><span>本地通知记账<small>覆盖微信、支付宝、银行/信用卡 App 及银行动账短信</small></span><input type="checkbox" checked={snapshot.enabled} disabled={busy || !hasNativeFinance()} onChange={event => void update({ enabled: event.target.checked })}/></label>
       <label><span>大额支出同步<small>单笔支出 ≥ {financeMoney(snapshot.thresholdMinor)}，独立发送到云端分析</small></span><input type="checkbox" checked={snapshot.cloudEnabled} disabled={busy || !hasNativeFinance()} onChange={event => void update({ cloudEnabled: event.target.checked })}/></label>
       <div className="finance-settings-info">{snapshot.notificationAccess ? '通知读取已开启' : '尚未开启通知读取'} · {snapshot.serverConfigured ? '已配置云端服务器' : '尚未配置云端服务器'}</div>
       {snapshot.lastError && <p role="status">{snapshot.lastError}</p>}
       <div className="finance-settings-actions"><button disabled={busy || !hasNativeFinance()} onClick={async () => { try { await requestDevicePermission('notifications'); } catch { onShowToast('无法打开通知使用权设置'); } }}>通知读取设置</button><button disabled={busy || !hasNativeFinance()} onClick={async () => { setBusy(true); try { await refreshFinance(true); onShowToast('已检查财务同步'); } catch (error) { onShowToast(error instanceof Error ? error.message : '财务接口暂不可用'); } finally { await load(); setBusy(false); } }}><RefreshCw size={15}/>重试同步</button></div>
+      <div className="finance-diag-section">
+        <button
+          type="button"
+          className="finance-diag-toggle"
+          aria-expanded={showDiagnostics}
+          onClick={() => {
+            setShowDiagnostics(prev => !prev);
+            if (!showDiagnostics) void load();
+          }}
+        >
+          <span>最近解析诊断（仅存本机 · {diagnostics.length} 条）</span>
+          <ChevronDown size={16} className={showDiagnostics ? 'is-open' : ''}/>
+        </button>
+        {showDiagnostics && (
+          diagnostics.length > 0 ? (
+            <ul className="finance-diag-list">
+              {diagnostics.map(item => (
+                <li key={item.id}>
+                  <div className="finance-diag-meta">
+                    <span>{diagChannelLabel(item.channel)} · {item.appName || '未知应用'}</span>
+                    <span>{formatDiagTime(item.occurredAt)}</span>
+                  </div>
+                  <div className="finance-diag-result">{financeDiagnosticLabel(item)}</div>
+                  {item.maskedPreview && <div className="finance-diag-preview">{item.maskedPreview}</div>}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="finance-diag-empty">尚未捕获到支付类通知。收到支付宝、微信支付、银行 App 或银行扣款短信后，会在这里显示脱敏解析结果。</p>
+          )
+        )}
+      </div>
     </div></CenteredDialog>}
   </>;
 }

@@ -50,4 +50,78 @@ public class FinanceNotificationParserTest {
         assertTrue(FinanceNotificationParser.isFinanceNotice("com.eg.android.AlipayGphone", "支付宝", "金额已隐藏", "新账单"));
         assertTrue(FinanceNotificationParser.isFinanceNotice("com.tencent.mm", "微信", "微信支付", "您有新通知"));
     }
+
+    @Test public void realWorldChinesePaymentFormats() {
+        // Grouped WeChat notification prefix
+        FinanceNotificationParser.Payment groupedWx = wx("[2条]微信支付", "[2条]微信支付: 已支付36.00元");
+        assertNotNull(groupedWx);
+        assertEquals("wechat", groupedWx.channel);
+        assertEquals("expense", groupedWx.direction);
+        assertEquals(3600L, groupedWx.amountMinor);
+
+        // Comma/parenthesis/merchant between verb and amount
+        assertEquals(3600L, ali("支出(快捷支付)36.00元，余额1,200.00元").amountMinor);
+        assertEquals(1250L, ali("你有一笔支出，金额12.50元").amountMinor);
+        assertEquals(3800L, ali("向星巴克付款38.00元").amountMinor);
+        assertEquals(2580L, ali("支付宝付款：美团外卖 25.80元").amountMinor);
+        assertEquals(3600L, ali("使用余额宝付款36.00元").amountMinor);
+        assertEquals(3600L, ali("支付成功36.00元（已立减2.00元）").amountMinor);
+
+        // WeChat refund still stays income (title 微信支付 must not falsely mark debit)
+        FinanceNotificationParser.Payment wxRefund = wx("微信支付", "微信支付：退款50.00元");
+        assertNotNull(wxRefund);
+        assertEquals("income", wxRefund.direction);
+        assertEquals(5000L, wxRefund.amountMinor);
+
+        // Bank & card apps (UnionPay / CMB Life)
+        FinanceNotificationParser.Payment unionPay = FinanceNotificationParser.parse(
+            "com.unionpay", "云闪付", "消费提醒", "尾号6688消费人民币89.90元，可用额度19,910.10元"
+        );
+        assertNotNull(unionPay);
+        assertEquals("bank", unionPay.channel);
+        assertEquals("expense", unionPay.direction);
+        assertEquals(8990L, unionPay.amountMinor);
+
+        // Bank transaction SMS (MIUI/Android MMS + shortcode / bank name)
+        FinanceNotificationParser.Payment ccbSms = FinanceNotificationParser.parse(
+            "com.miui.mms", "短信", "95533",
+            "【建设银行】您尾号8899的龙卡于05月12日14:20消费支出人民币128.50元，活期余额3,456.78元。"
+        );
+        assertNotNull(ccbSms);
+        assertEquals("bank", ccbSms.channel);
+        assertEquals("expense", ccbSms.direction);
+        assertEquals(12850L, ccbSms.amountMinor);
+
+        FinanceNotificationParser.Payment cmbIncomeSms = FinanceNotificationParser.parse(
+            "com.android.mms", "信息", "95555",
+            "【招商银行】您账户1234于05月12日10:05银联入账人民币5,000.00元，余额15,000.00元。"
+        );
+        assertNotNull(cmbIncomeSms);
+        assertEquals("bank", cmbIncomeSms.channel);
+        assertEquals("income", cmbIncomeSms.direction);
+        assertEquals(500000L, cmbIncomeSms.amountMinor);
+
+        // Non-bank SMS must remain ignored
+        assertNull(FinanceNotificationParser.parse("com.miui.mms", "短信", "顺丰速运", "您的包裹已派送，消费0元"));
+        assertFalse(FinanceNotificationParser.isFinanceNotice("com.miui.mms", "短信", "顺丰速运", "取件码1234"));
+    }
+
+    @Test public void parseDiagnosticsProvideReasonsAndMaskSecrets() {
+        FinanceNotificationParser.ParseResult wxPlaceholder = FinanceNotificationParser.parseWithReason(
+            "com.tencent.mm", "微信", "微信支付", "微信支付凭证"
+        );
+        assertNull(wxPlaceholder.payment);
+        assertEquals("skipped", wxPlaceholder.outcome);
+        assertEquals("wechat_no_amount_placeholder", wxPlaceholder.reason);
+
+        FinanceNotificationParser.ParseResult otp = FinanceNotificationParser.parseWithReason(
+            "com.miui.mms", "短信", "95555", "【招商银行】您尾号1234卡消费验证码 839201，订单号 9876543210"
+        );
+        assertNull(otp.payment);
+        assertEquals("skipped", otp.outcome);
+        assertEquals("unsafe_keyword", otp.reason);
+        assertFalse(otp.maskedPreview.contains("839201"));
+        assertFalse(otp.maskedPreview.contains("1234"));
+        assertFalse(otp.maskedPreview.contains("9876543210"));
+    }
 }

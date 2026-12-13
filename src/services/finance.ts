@@ -12,9 +12,20 @@ export interface FinanceEvent {
   sourcePackage: string;
 }
 export interface FinanceInsight { eventId: string; summary: string; analyzedAt: string }
+export interface FinanceParseDiagnostic {
+  id: number;
+  occurredAt: number;
+  channel: string;
+  appName: string;
+  maskedPreview: string;
+  outcome: 'parsed' | 'skipped' | 'duplicate' | string;
+  reason: string;
+  amountMinor: number;
+}
 export interface FinanceSnapshot {
   events: FinanceEvent[];
   insights: FinanceInsight[];
+  diagnostics?: FinanceParseDiagnostic[];
   enabled: boolean;
   cloudEnabled: boolean;
   thresholdMinor: number;
@@ -32,7 +43,20 @@ const bridge = registerPlugin<{
   refresh(options: { retryRejected: boolean }): Promise<{ ok: boolean }>;
 }>('FinanceBridge');
 export const hasNativeFinance = () => Capacitor.isNativePlatform() && Capacitor.isPluginAvailable('FinanceBridge');
-export const emptyFinanceSnapshot = (): FinanceSnapshot => ({ events: [], insights: [], enabled: true, cloudEnabled: true, thresholdMinor: 50000, serverConfigured: false, notificationAccess: false, pendingCount: 0, sentCount: 0, rejectedCount: 0, lastError: '' });
+export const emptyFinanceSnapshot = (): FinanceSnapshot => ({
+  events: [],
+  insights: [],
+  diagnostics: [],
+  enabled: true,
+  cloudEnabled: true,
+  thresholdMinor: 50000,
+  serverConfigured: false,
+  notificationAccess: false,
+  pendingCount: 0,
+  sentCount: 0,
+  rejectedCount: 0,
+  lastError: '',
+});
 export async function configureFinance(settings: FinanceSettings): Promise<void> {
   const next = { ...settings };
   if (next.serverUrl !== undefined) {
@@ -65,10 +89,59 @@ export function financeDailyTotals(events: FinanceEvent[], month: string, now = 
   });
 }
 
+export function financeDiagnosticLabel(diag: FinanceParseDiagnostic): string {
+  if (diag.outcome === 'parsed') {
+    const dir = diag.reason === 'parsed_income' ? '收入' : '支出';
+    return `已入账 · ${dir} ${financeMoney(diag.amountMinor)}`;
+  }
+  if (diag.outcome === 'duplicate') {
+    return `重复通知已忽略 · ${financeMoney(diag.amountMinor)}`;
+  }
+  const map: Record<string, string> = {
+    wechat_no_amount_placeholder: '跳过 · 微信通知仅显示凭证，未包含金额',
+    unsafe_keyword: '跳过 · 命中非成交/验证码/提醒规则',
+    foreign_currency: '跳过 · 外币交易暂不计入人民币账本',
+    no_amount: '跳过 · 未识别到明确交易金额',
+    no_direction: '跳过 · 无法判断支出或收入方向',
+    ambiguous_amount: '跳过 · 出现多个不同金额，保守未记',
+    ambiguous_direction: '跳过 · 同时含收支词，保守未记',
+    amount_out_of_range: '跳过 · 金额超出有效范围',
+    not_finance_source: '跳过 · 非支付通知来源',
+  };
+  return map[diag.reason] || `跳过 · ${diag.reason}`;
+}
+
+const BANK_NAME_RE = /工商银行|建设银行|农业银行|中国银行|交通银行|招商银行|邮储银行|邮政储蓄|浦发银行|中信银行|民生银行|兴业银行|平安银行|光大银行|广发银行|华夏银行|北京银行|上海银行|江苏银行|宁波银行|网商银行|微众银行|手机银行|农商银行|农村商业银行|中国银联|云闪付|掌上生活|买单吧|发现精彩|动卡空间|阳光惠生活|全民生活|好兴动|工银e生活|缤纷生活|农行掌银|平安口袋银行|邮储信用卡/;
+const BANK_SHORTCODE_RE = /(?:^|[^0-9])(95588|95533|95599|95566|95559|95555|95580|95528|95558|95568|95561|95511|95595|95508|95577|95526|95516|1069\d{4,12})(?:[^0-9]|$)/;
+const SMS_PACKAGES = new Set([
+  'com.android.mms',
+  'com.miui.mms',
+  'com.xiaomi.mms',
+  'com.google.android.apps.messaging',
+  'com.samsung.android.messaging',
+  'com.huawei.message',
+  'com.hihonor.message',
+  'com.oplus.mms',
+  'com.coloros.mms',
+  'com.vivo.message',
+  'com.oneplus.mms',
+]);
+
 /** A financial notice must never hitchhike in ordinary phone-to-chat context. */
 export function isFinanceNotification(notice: { packageName?: string; appName?: string; title?: string; text?: string; financeCandidate?: boolean }): boolean {
   if (notice.financeCandidate) return true;
   if (notice.packageName === 'com.eg.android.AlipayGphone') return true;
-  if (notice.packageName === 'com.tencent.mm') return /微信支付|微信收款助手|微信支付凭证|微信转账|收款到账通知|微信收款通知/.test(notice.title || '') || (notice.text || '').trim().startsWith('微信支付');
-  return /工商银行|建设银行|农业银行|中国银行|交通银行|招商银行|邮储银行|邮政储蓄|浦发银行|中信银行|民生银行|兴业银行|平安银行|光大银行|广发银行|华夏银行|北京银行|上海银行|江苏银行|宁波银行|网商银行|微众银行|手机银行|农商银行|农村商业银行/.test(notice.appName || '');
+  const cleanTitle = (notice.title || '').trim().replace(/^\[\d+条\]\s*/, '');
+  const cleanText = (notice.text || '').trim().replace(/^\[\d+条\]\s*/, '');
+  if (notice.packageName === 'com.tencent.mm') {
+    return /微信支付|微信收款助手|微信支付凭证|微信转账|收款到账通知|微信收款通知/.test(cleanTitle)
+      || cleanText.startsWith('微信支付')
+      || cleanText.startsWith('微信收款');
+  }
+  if (BANK_NAME_RE.test(notice.appName || '')) return true;
+  if ((notice.packageName && SMS_PACKAGES.has(notice.packageName)) || /^(?:短信|信息|消息|Messages)$/i.test((notice.appName || '').trim())) {
+    const combined = `${cleanTitle} ${cleanText}`;
+    return BANK_NAME_RE.test(combined) || BANK_SHORTCODE_RE.test(combined);
+  }
+  return false;
 }

@@ -1,24 +1,56 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { App as CapacitorApp } from '@capacitor/app';
-import { RefreshCw, Search } from 'lucide-react';
+import { ChevronDown, RefreshCw, Search, Trash2 } from 'lucide-react';
 import {
+  clearDeviceNotifications,
   getNotificationSourceSettings,
+  getNotificationStorageSummary,
   hasNativeDeviceBridge,
   openDeviceNotificationSettings,
   saveNotificationSourceSettings,
   type NotificationSourceSettings as SourceSettings,
+  type NotificationStorageSummary,
 } from '../services/deviceBridge';
+
+function formatCapturedTime(ts: number): string {
+  if (!ts) return '';
+  const d = new Date(ts);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const min = String(d.getMinutes()).padStart(2, '0');
+  return `${mm}-${dd} ${hh}:${min}`;
+}
+
+function syncStateLabel(state?: string, financeCandidate?: boolean): string {
+  if (financeCandidate) return '财务通道';
+  if (state === 'pending') return '待同步';
+  if (state === 'acked') return '已同步';
+  if (state === 'rejected') return '同步受阻';
+  return '仅本地';
+}
 
 export function NotificationSourceSettings() {
   const supported = hasNativeDeviceBridge();
   const [settings, setSettings] = useState<SourceSettings | null>(null);
+  const [storage, setStorage] = useState<NotificationStorageSummary | null>(null);
+  const [showRecent, setShowRecent] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
   const [search, setSearch] = useState('');
-  const [pending, setPending] = useState<'read' | 'save' | null>(null);
+  const [pending, setPending] = useState<'read' | 'save' | 'clear' | null>(null);
   const [error, setError] = useState('');
   const busy = useRef(false);
 
+  const loadStorage = useCallback(async () => {
+    try {
+      setStorage(await getNotificationStorageSummary(20));
+    } catch {
+      // Keep older APK builds resilient if native summary method is unavailable
+    }
+  }, []);
+
   const run = useCallback(async (
-    operation: 'read' | 'save',
+    operation: 'read' | 'save' | 'clear',
     request: () => Promise<SourceSettings>,
   ) => {
     if (busy.current) return;
@@ -27,13 +59,20 @@ export function NotificationSourceSettings() {
     setError('');
     try {
       setSettings(await request());
+      await loadStorage();
     } catch {
-      setError(operation === 'save' ? '保存失败，请重试。' : '读取通知来源失败，请刷新重试。');
+      setError(
+        operation === 'save'
+          ? '保存失败，请重试。'
+          : operation === 'clear'
+            ? '清空本地通知失败，请重试。'
+            : '读取通知来源失败，请刷新重试。',
+      );
     } finally {
       busy.current = false;
       setPending(null);
     }
-  }, []);
+  }, [loadStorage]);
 
   const refresh = useCallback(() => run('read', getNotificationSourceSettings), [run]);
 
@@ -54,6 +93,18 @@ export function NotificationSourceSettings() {
     void run('save', () => saveNotificationSourceSettings({ paused, selectedPackages }));
   };
 
+  const handleClearLocal = () => {
+    if (!confirmClear) {
+      setConfirmClear(true);
+      return;
+    }
+    setConfirmClear(false);
+    void run('clear', async () => {
+      await clearDeviceNotifications();
+      return getNotificationSourceSettings();
+    });
+  };
+
   const query = search.trim().toLowerCase();
   const selected = new Set(settings?.selectedPackages);
   const sources = (settings?.sources ?? [])
@@ -63,7 +114,7 @@ export function NotificationSourceSettings() {
   return (
     <div className="space-y-3.5 text-base">
       <div className="text-[var(--relay-text-muted)]">
-        选择日后允许后台同步的应用。当前仅保存设置，后台同步待接入。
+        手机通知自动脱敏后持久留存在本机数据库（保留 14 天）；勾选的应用将标记为待同步队列。
       </div>
 
       {settings && <section className="muse-card divide-y divide-[var(--relay-tile-border)] rounded-[15px] px-4">
@@ -86,7 +137,7 @@ export function NotificationSourceSettings() {
         <label className="flex min-h-14 items-center justify-between gap-3 py-2.5">
           <div>
             <div className="font-medium">暂停通知同步</div>
-            <div id="pause-notifications-hint" className="text-sm text-[var(--relay-text-muted)]">暂停时保留已选应用</div>
+            <div id="pause-notifications-hint" className="text-sm text-[var(--relay-text-muted)]">暂停时保留已选应用与本地留存</div>
           </div>
           <span className="relative inline-flex shrink-0 items-center">
             <input
@@ -105,6 +156,65 @@ export function NotificationSourceSettings() {
         </label>
       </section>}
 
+      {storage && <section aria-labelledby="notification-storage-heading" className="muse-card rounded-[15px] p-4 space-y-2.5">
+        <div className="flex min-h-11 items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setShowRecent(prev => !prev)}
+            aria-expanded={showRecent}
+            className="flex min-h-11 min-w-0 flex-1 items-center justify-between gap-2 text-left"
+          >
+            <div className="min-w-0">
+              <h3 id="notification-storage-heading" className="font-semibold">本地留存</h3>
+              <div className="mt-0.5 text-sm text-[var(--relay-text-muted)] tabular-nums">
+                已存 {storage.totalCount} 条 · 待同步 {storage.pendingCount} 条 · 保留 {storage.retentionDays} 天
+              </div>
+            </div>
+            <ChevronDown
+              aria-hidden="true"
+              className={`h-4 w-4 shrink-0 text-[var(--relay-text-muted)] transition-transform duration-150 ${showRecent ? 'rotate-180' : ''}`}
+            />
+          </button>
+          {storage.totalCount > 0 && (
+            <button
+              type="button"
+              disabled={pending !== null}
+              onClick={handleClearLocal}
+              className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-[15px] px-2.5 text-sm text-[var(--relay-text-muted)] hover:bg-[var(--relay-tile-hover)] disabled:opacity-50 whitespace-nowrap"
+            >
+              <Trash2 aria-hidden="true" className="h-3.5 w-3.5" />
+              <span>{confirmClear ? '确认清空' : '清空'}</span>
+            </button>
+          )}
+        </div>
+
+        {showRecent && (
+          storage.recentEvents.length > 0 ? (
+            <ul className="divide-y divide-[var(--relay-tile-border)] border-t border-[var(--relay-tile-border)] pt-1">
+              {storage.recentEvents.map(item => (
+                <li key={item.eventId || item.id} className="py-2.5 space-y-1">
+                  <div className="flex items-center justify-between gap-2 text-xs text-[var(--relay-text-muted)] tabular-nums">
+                    <span className="truncate font-medium text-[var(--relay-text)]">{item.appName || item.packageName}</span>
+                    <span className="shrink-0 whitespace-nowrap">
+                      {formatCapturedTime(item.occurredAt || item.timestamp)} · {syncStateLabel(item.syncState, item.financeCandidate)}
+                    </span>
+                  </div>
+                  <div className="text-sm leading-snug text-[var(--relay-text-muted)] break-words">
+                    {item.financeCandidate
+                      ? '支付类通知已隔离至本地财务解析通道'
+                      : [item.title, item.text].filter(Boolean).join(' · ') || '（无正文）'}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <div className="border-t border-[var(--relay-tile-border)] pt-2.5 text-sm text-[var(--relay-text-muted)]">
+              暂无本地留存通知。收到新通知后会自动落盘并显示在这里。
+            </div>
+          )
+        )}
+      </section>}
+
       <section aria-labelledby="notification-sources-heading" aria-busy={pending !== null} className="muse-card space-y-2 rounded-[15px] p-4">
         <div className="flex min-h-9 items-center justify-between gap-2">
           <h3 id="notification-sources-heading" className="font-semibold">通知来源</h3>
@@ -119,7 +229,10 @@ export function NotificationSourceSettings() {
               type="button"
               aria-label="刷新通知来源"
               disabled={pending !== null}
-              onClick={() => void refresh()}
+              onClick={() => {
+                setConfirmClear(false);
+                void refresh();
+              }}
               className="grid h-11 w-11 place-items-center rounded-[15px] text-[var(--relay-text-muted)] hover:bg-[var(--relay-tile-hover)] disabled:opacity-50"
             ><RefreshCw aria-hidden="true" className={`h-4 w-4${pending === 'read' ? ' animate-spin' : ''}`} /></button>
           </div>
