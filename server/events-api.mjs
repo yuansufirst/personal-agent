@@ -129,11 +129,23 @@ function percentile(sorted, ratio) {
  * - POST /api/events/ingest   (single or batch up to 50 events, idempotent with receipts)
  * - GET  /api/events/recent   (recent persisted events for P3 cognition & inspection)
  * - GET  /api/events/stats    (P2 reliability latency metrics across the 4 timestamps)
+ *
+ * @param {object} options
+ * @param {string} options.directory
+ * @param {(request: any) => boolean | Promise<boolean>} options.authorize
+ * @param {number} [options.maxRetained]
+ * @param {((record: any) => any)} [options.onEventAccepted]
  */
-export async function createEventsApi({ directory, authorize, maxRetained = 10000 }) {
+export async function createEventsApi({
+  directory,
+  authorize,
+  maxRetained = 10000,
+  onEventAccepted = undefined,
+}) {
   if (!directory || typeof authorize !== 'function') {
     throw new Error('directory and authorize are required');
   }
+  const notifyAccepted = typeof onEventAccepted === 'function' ? onEventAccepted : null;
   const baseDir = resolve(directory);
   await mkdir(baseDir, { recursive: true });
 
@@ -377,6 +389,13 @@ export async function createEventsApi({ directory, authorize, maxRetained = 1000
               received_at: receivedAt,
               status: 'accepted',
             });
+            if (notifyAccepted) {
+              try {
+                await notifyAccepted(record);
+              } catch {
+                // Isolate downstream consumers (e.g. P3 cognition) so P2 persistence & ack never fail.
+              }
+            }
           }
 
           await pruneIfNeeded();

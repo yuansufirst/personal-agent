@@ -24,6 +24,7 @@
     "test:sessions": "tsx --test tests/dshSessionSelection.test.ts",
     "test:finance": "tsx --test tests/finance.test.ts tests/financeServer.test.ts",
     "test:events": "tsx --test tests/eventsServer.test.ts",
+    "test:cognition": "tsx --test tests/cognitionEngine.test.ts",
     "cap:sync": "CAPACITOR_BUILD=1 VITE_BASE=/ vite build && npx cap sync android"
   },
   "dependencies": {

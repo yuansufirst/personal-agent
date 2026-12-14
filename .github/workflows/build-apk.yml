@@ -47,6 +47,7 @@ jobs:
           npm run test:connection
           npm run test:finance
           npm run test:events
+          npm run test:cognition
           CAPACITOR_BUILD=1 VITE_BASE=/ npm run build
           npx cap sync android
 
