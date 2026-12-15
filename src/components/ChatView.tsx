@@ -814,7 +814,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   {isUser ? (
                     <div className="relay-user-message">
                       {msg.attachments?.length ? <div className="flex flex-wrap justify-end gap-2">{msg.attachments.map((att,idx)=><FileAttachmentCard key={idx} att={att} serverUrl={config.serverUrl} compact onOpenLightbox={setLightboxImage} onShowToast={onShowToast}/>)}</div> : null}
-                      {(msg.content || msg.quote) && <div className="chat-bubble-user px-4 py-3 whitespace-pre-wrap">
+                      {(msg.content || msg.quote) && <div className="chat-bubble-user px-4 py-3 whitespace-pre-wrap break-words">
                         {msg.quote && <button type="button" className="relay-sent-quote" onClick={()=>{const element=[...document.querySelectorAll<HTMLElement>('[data-message-id]')].find(el=>el.dataset.messageId===msg.quote!.messageId);element?.scrollIntoView({block:'center',behavior:'smooth'});}}><strong>{msg.quote.author}</strong><span>{msg.quote.content}</span></button>}
                         {msg.content}
                       </div>}
