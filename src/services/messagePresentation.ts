@@ -1,4 +1,5 @@
 import type { ChatMessage, MessageQuote } from '../types/relay';
+import { stripInlineCardSlots } from './a2uiProtocol';
 
 /** Reasoning is never presentation text, including incomplete streamed tags. */
 export function visibleAssistantText(text: string): string {
@@ -21,6 +22,9 @@ export function parseQuotedPrompt(content: string): { content: string; quote?: M
   } catch { return { content }; }
 }
 export function messageActionText(message: ChatMessage): string {
-  const text = message.role === 'assistant' ? visibleAssistantText(message.content) : message.content;
+  const text =
+    message.role === 'assistant'
+      ? stripInlineCardSlots(visibleAssistantText(message.content))
+      : message.content;
   return text.trim() || message.cards?.map(card => 'title' in card.data ? card.data.title : 'name' in card.data ? card.data.name : '').filter(Boolean).join('\n') || '';
 }

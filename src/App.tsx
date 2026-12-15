@@ -46,7 +46,7 @@ import { replyConnectionFailure } from './services/chatConnection';
 import { NavigationMenu, PrimaryNavigation, type SpaceDestination } from './components/AppNavigation';
 import type { LibrarySection } from './components/LibraryHome';
 import { streamAgentReply } from './services/agentClient';
-import { buildFiveCardsShowcase } from './services/cardProtocol';
+import { buildInlineCardsShowcaseMessage } from './services/cardProtocol';
 import {
   cancelDshSession,
   fetchDshSessionState,
@@ -2286,16 +2286,16 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
 
   const handlePreviewFiveCards = () => {
     setActiveTab('chat');
+    const showcase = buildInlineCardsShowcaseMessage();
     const previewMsg: ChatMessage = {
       id: `cards-preview-${Date.now()}`,
       role: 'assistant',
       timestamp: nowTimeString(),
-      content:
-        '已为你展开全部 5 种交互卡片（高德地图 · 论文简报 · 日程提醒 · 设备文件 · 电脑审批），所有按钮均可以直接点击交互。若想让云端助理在真实对话里自动返回这些卡片，可在卡片面板点「发给助理记住协议」。',
-      cards: buildFiveCardsShowcase(),
+      content: showcase.content,
+      cards: showcase.cards,
     };
     updateSessionMessages(activeSession.id, (prev) => [...prev, previewMsg]);
-    showToast('已展示全部 5 种交互卡片');
+    showToast('已展示内嵌阅读卡片与交互卡片预览');
   };
 
   const navigatePage = (tab: TabKey, section?: SpaceDestination) => {

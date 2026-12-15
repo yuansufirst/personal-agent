@@ -4,6 +4,12 @@ import {
   inferGoalCategory,
   normalizeGoalCategory,
 } from './agentSyncProtocol';
+import {
+  buildA2UIInlineShowcaseMessage,
+  buildA2UIReadingShowcase,
+  extractA2UISurfacesFromText,
+  parseA2UISurfaces,
+} from './a2uiProtocol';
 import { parseScheduleTiming } from './scheduleCalendar';
 
 /**
@@ -145,6 +151,30 @@ export const RELAY_CARDS_PROTOCOL_PROMPT = `请将以下「Relay 移动端卡片
 \`\`\`
 （说明：当你要把云端生成的图片或任意文件发给我时，可直接输出 Markdown 图片 \`![说明](https://域名/路径或data:image/png;base64,...)\`，或输出上面的 \`type: "file"\` 卡片并填入 \`downloadUrl\` / \`receiptId\` / \`dataUrl\`，手机端会自动渲染图片/音视频预览并支持一键保存到相册或下载目录。）
 
+6. P1 动态阅读卡片（Google A2UI 声明式协议，纯展示 + 标签切换 + 表格 + 轻量图表 + 本地勾选清单 + 横向滑卡；支持直接穿插在正文段落之间内嵌展示，日常闲聊直接发纯文本即可；暂不使用滑块、动态计算器或复杂表单）：
+\`\`\`a2ui
+{
+  "surfaceId": "summary-001",
+  "title": "卡片标题",
+  "subtitle": "简短副标题（可选）",
+  "frameless": false,
+  "root": "root",
+  "dataModel": { "progress": 80 },
+  "components": [
+    { "id": "root", "type": "Tabs", "tabItems": [
+      { "title": "结论", "child": "tab1" },
+      { "title": "清单", "child": "tab2" }
+    ]},
+    { "id": "tab1", "type": "Column", "children": ["t1", "kv1", "p1"] },
+    { "id": "t1", "type": "Text", "usageHint": "body", "text": "核心结论正文" },
+    { "id": "kv1", "type": "KeyValue", "items": [{ "label": "时间", "value": "明天 15:00" }] },
+    { "id": "p1", "type": "Progress", "label": "准备进度", "value": { "path": "/progress" }, "max": 100 },
+    { "id": "tab2", "type": "Checklist", "items": [{ "title": "条目一", "checked": false }] }
+  ]
+}
+\`\`\`
+（可用组件目录：Card / Column / Row / Tabs / Text / Metric / KeyValue / List / Checklist / Table / Carousel / Chart / Progress / Image / Divider；把 \`\`\`a2ui 代码块写在正文段落中间即可按位置内嵌渲染；设置 frameless: true 可让 2×2 Metric 网格或 Carousel 直接平铺在画布中；同样兼容标准 A2UI JSONL 消息 surfaceUpdate + dataModelUpdate + beginRendering。）
+
 规则：JSON 必须严格合法、不含注释；每次可按需输出 1 张或多张卡片。`;
 
 const VALID_CARD_TYPES = new Set([
@@ -155,6 +185,7 @@ const VALID_CARD_TYPES = new Set([
   'file',
   'map',
   'device-action',
+  'a2ui',
 ]);
 
 function normalizeCard(raw: unknown): InteractiveCard | null {
@@ -163,6 +194,11 @@ function normalizeCard(raw: unknown): InteractiveCard | null {
   const type = typeof obj.type === 'string' ? obj.type.trim() : '';
   if (!VALID_CARD_TYPES.has(type) || !obj.data || typeof obj.data !== 'object') {
     return null;
+  }
+
+  if (type === 'a2ui') {
+    const surfaces = parseA2UISurfaces(obj.data);
+    return surfaces.length ? { type: 'a2ui', data: surfaces[0] } : null;
   }
 
   if (type === 'briefing') {
@@ -382,13 +418,18 @@ export function extractRelayCards(rawText: string): {
   syncPayloads: AgentAppSyncPayload[];
 } {
   const { cleanText: afterSyncText, syncPayloads } = extractAgentSyncPayloads(rawText);
-  const cards: InteractiveCard[] = [];
+  const { cleanText: afterA2UIText, surfaces: a2uiSurfaces } =
+    extractA2UISurfacesFromText(afterSyncText);
+  const cards: InteractiveCard[] = a2uiSurfaces.map((surface) => ({
+    type: 'a2ui',
+    data: surface,
+  }));
   const blocksToStrip: string[] = [];
 
   const cardRegex = /```(?:relay[-_]card|json)\s*([\s\S]*?)```/gi;
   let match: RegExpExecArray | null;
 
-  while ((match = cardRegex.exec(afterSyncText)) !== null) {
+  while ((match = cardRegex.exec(afterA2UIText)) !== null) {
     const fullMatch = match[0];
     const isExplicitRelayBlock = /^```relay[-_]card/i.test(fullMatch);
     const body = match[1].trim();
@@ -416,7 +457,7 @@ export function extractRelayCards(rawText: string): {
 
   const actionRegex = /```relay[-_]action\s*([\s\S]*?)```/gi;
   let actionIdx = 0;
-  while ((match = actionRegex.exec(afterSyncText)) !== null) {
+  while ((match = actionRegex.exec(afterA2UIText)) !== null) {
     blocksToStrip.push(match[0]);
     try {
       const parsed = JSON.parse(match[1].trim());
@@ -441,7 +482,7 @@ export function extractRelayCards(rawText: string): {
     }
   }
 
-  let cleanText = afterSyncText;
+  let cleanText = afterA2UIText;
   for (const block of blocksToStrip) {
     cleanText = cleanText.replace(block, '');
   }
@@ -512,7 +553,12 @@ export const INTERACTIVE_CARD_TRIGGERS: CardQuickTrigger[] = [
  */
 export function buildFiveCardsShowcase(): InteractiveCard[] {
   const ts = Date.now().toString(36);
+  const a2uiCards: InteractiveCard[] = buildA2UIReadingShowcase().map((surface) => ({
+    type: 'a2ui',
+    data: surface,
+  }));
   return [
+    ...a2uiCards,
     {
       type: 'map',
       data: {
@@ -609,4 +655,24 @@ export function buildFiveCardsShowcase(): InteractiveCard[] {
       },
     },
   ];
+}
+
+/**
+ * Generates a ChatGPT-style inline preview message interleaving prose with
+ * lightweight A2UI reading cards, followed by the 5 interactive Relay cards.
+ */
+export function buildInlineCardsShowcaseMessage(): {
+  content: string;
+  cards: InteractiveCard[];
+} {
+  const inlineDemo = buildA2UIInlineShowcaseMessage();
+  const a2uiCards: InteractiveCard[] = inlineDemo.surfaces.map((surface) => ({
+    type: 'a2ui',
+    data: surface,
+  }));
+  const legacyCards = buildFiveCardsShowcase().filter((card) => card.type !== 'a2ui');
+  return {
+    content: inlineDemo.content,
+    cards: [...a2uiCards, ...legacyCards],
+  };
 }

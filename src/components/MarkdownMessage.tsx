@@ -145,7 +145,7 @@ function safeUrlTransform(url: string): string {
   return trimmed;
 }
 
-export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({
+export const MarkdownMessage: React.FC<MarkdownMessageProps> = React.memo(({
   content,
   serverUrl,
   onOpenLightbox,
@@ -158,17 +158,17 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({
         urlTransform={safeUrlTransform}
         components={{
           h1: ({ children }) => (
-            <h1 className="mt-5 mb-2.5 text-xl font-semibold tracking-tight text-zinc-950 dark:text-zinc-50 first:mt-0">
+            <h1 className="mt-6 mb-2.5 text-[21px] font-semibold tracking-tight text-[var(--relay-text)] first:mt-0">
               {children}
             </h1>
           ),
           h2: ({ children }) => (
-            <h2 className="mt-5 mb-2 text-[17px] font-semibold tracking-tight text-zinc-950 dark:text-zinc-50 first:mt-0">
+            <h2 className="mt-6 mb-2 text-[19px] font-semibold tracking-tight text-[var(--relay-text)] first:mt-0">
               {children}
             </h2>
           ),
           h3: ({ children }) => (
-            <h3 className="mt-4 mb-1.5 text-[15px] font-semibold text-zinc-900 dark:text-zinc-100 first:mt-0">
+            <h3 className="mt-4 mb-1.5 text-[16px] font-semibold text-[var(--relay-text)] first:mt-0">
               {children}
             </h3>
           ),
@@ -185,7 +185,7 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({
               {children}
             </blockquote>
           ),
-          hr: () => <hr className="my-5 border-stone-200 dark:border-zinc-800" />,
+          hr: () => <hr className="my-5 border-black/[0.08] dark:border-white/[0.09]" />,
           img: ({ src, alt }) => (
             <span className="my-2.5 block">
               <CloudImage
@@ -203,25 +203,25 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({
             </MarkdownLink>
           ),
           strong: ({ children }) => (
-            <strong className="font-semibold text-zinc-950 dark:text-zinc-50">{children}</strong>
+            <strong className="font-semibold text-[var(--relay-text)]">{children}</strong>
           ),
           table: ({ children }) => (
-            <div className="my-3.5 overflow-x-auto rounded-2xl border border-stone-200/80 dark:border-zinc-800">
-              <table className="w-full border-collapse text-left text-[13px]">{children}</table>
+            <div className="my-3.5 overflow-x-auto rounded-[18px] border border-black/[0.08] bg-white dark:border-white/[0.09] dark:bg-[#161B24]">
+              <table className="w-full border-collapse text-left text-[14.5px]">{children}</table>
             </div>
           ),
           thead: ({ children }) => (
-            <thead className="bg-stone-100/80 text-zinc-700 dark:bg-zinc-900 dark:text-zinc-300">
+            <thead className="text-[13px] text-[var(--relay-text-muted)]">
               {children}
             </thead>
           ),
           th: ({ children }) => (
-            <th className="border-b border-stone-200/80 px-3.5 py-2.5 font-semibold dark:border-zinc-800">
+            <th className="border-b border-black/[0.08] px-3.5 py-2.5 font-medium dark:border-white/[0.09]">
               {children}
             </th>
           ),
           td: ({ children }) => (
-            <td className="border-b border-stone-100 px-3.5 py-2.5 last:border-b-0 dark:border-zinc-800/70">
+            <td className="border-b border-black/[0.05] px-3.5 py-2.5 last:border-b-0 dark:border-white/[0.06]">
               {children}
             </td>
           ),
@@ -245,4 +245,4 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({
       </ReactMarkdown>
     </div>
   );
-};
+});

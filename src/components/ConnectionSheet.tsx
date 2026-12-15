@@ -117,11 +117,11 @@ export const ConnectionSheet: React.FC<ConnectionSheetProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/35 backdrop-blur-xs sm:items-center sm:p-4 dark:bg-black/65"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 sm:items-center sm:p-4 dark:bg-black/65"
       onClick={onClose}
     >
       <div
-        className="board-backdrop flex max-h-[90vh] w-full max-w-xl flex-col overflow-hidden rounded-t-[28px] border border-[var(--relay-tile-border)] text-[var(--relay-text)] shadow-2xl sm:rounded-[26px]"
+        className="board-backdrop flex max-h-[90vh] w-full max-w-xl flex-col overflow-hidden rounded-t-[28px] border border-[var(--relay-tile-border)] text-[var(--relay-text)] sm:rounded-[26px]"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mx-auto mt-3 h-1 w-10 shrink-0 rounded-full bg-black/15 dark:bg-white/20 sm:hidden" />

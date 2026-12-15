@@ -32,6 +32,7 @@ import type {
   ReminderItem,
 } from '../types/relay';
 import { InteractiveMapCard } from './InteractiveMapCard';
+import { A2UIReadingCard } from './A2UIReadingCard';
 import { AttachmentCategoryIcon, CloudImage } from './CloudMedia';
 import {
   getFileTypeMeta,
@@ -114,6 +115,17 @@ export const InteractiveCardRenderer: React.FC<InteractiveCardRendererProps> = (
   const [expanded, setExpanded] = useState(false);
   const [downloadingFile, setDownloadingFile] = useState(false);
   const [downloadedFile, setDownloadedFile] = useState(false);
+
+  if (card.type === 'a2ui') {
+    return (
+      <A2UIReadingCard
+        surface={card.data}
+        serverUrl={serverUrl}
+        onOpenLightbox={onOpenLightbox}
+        inDialog
+      />
+    );
+  }
 
   if (card.type === 'map') {
     return <InteractiveMapCard item={card.data} onAskAboutMap={onAskAboutMap} />;

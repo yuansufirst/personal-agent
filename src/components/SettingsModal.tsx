@@ -93,21 +93,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [showNotificationSources, setShowNotificationSources] = useState(false);
   React.useEffect(() => {
     if (!open) return;
-    const read = () => setReceiptStatus(deliveryReceipts?.getStatus() || null);
-    read(); const timer = window.setInterval(read,1000);
+    const read = () => {
+      const next = deliveryReceipts?.getStatus() || null;
+      setReceiptStatus((prev) => {
+        if (prev === next) return prev;
+        if (
+          prev &&
+          next &&
+          prev.confirmedCount === next.confirmedCount &&
+          prev.pendingCount === next.pendingCount &&
+          prev.lastError === next.lastError &&
+          prev.lastConfirmed?.turnId === next.lastConfirmed?.turnId &&
+          prev.lastConfirmed?.at === next.lastConfirmed?.at
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    };
+    read();
+    const timer = window.setInterval(read, 1000);
     return () => window.clearInterval(timer);
-  },[open,deliveryReceipts]);
+  }, [open, deliveryReceipts]);
 
   React.useEffect(() => {
     if (open) {
-      setNameDraft(profile.name);
-      setSubtitleDraft(profile.subtitle);
-      setSessionDraft('');
+      setNameDraft((prev) => (prev === profile.name ? prev : profile.name));
+      setSubtitleDraft((prev) => (prev === profile.subtitle ? prev : profile.subtitle));
+      setSessionDraft((prev) => (prev === '' ? prev : ''));
     }
   }, [open, profile.name, profile.subtitle]);
 
   React.useEffect(() => {
-    if (!open) setShowNotificationSources(false);
+    if (!open) setShowNotificationSources((prev) => (prev ? false : prev));
   }, [open]);
 
   const currentAvatarSrc = resolveAvatarSrc(profile);
@@ -149,17 +167,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          transition={{ duration: 0.18 }}
-          className="fixed inset-0 z-50 flex items-end justify-center bg-black/35 backdrop-blur-xs sm:items-center sm:p-4 dark:bg-black/60"
+          transition={{ duration: 0.14 }}
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 sm:items-center sm:p-4 dark:bg-black/65"
           onClick={onClose}
         >
           <motion.div
-            initial={{ opacity: 0, y: 28, scale: 0.97 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 20, scale: 0.97 }}
-            transition={{ type: 'spring', stiffness: 380, damping: 32 }}
+            initial={{ opacity: 0, y: 18 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 14 }}
+            transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
             onClick={(e) => e.stopPropagation()}
-            className="board-backdrop flex max-h-[88vh] w-full max-w-md flex-col overflow-hidden rounded-t-[28px] border border-[var(--relay-tile-border)] text-[var(--relay-text)] shadow-2xl sm:rounded-[28px]"
+            className="board-backdrop flex max-h-[88vh] w-full max-w-md flex-col overflow-hidden rounded-t-[28px] border border-[var(--relay-tile-border)] text-[var(--relay-text)] will-change-transform sm:rounded-[28px]"
           >
             <div className="mx-auto mt-2.5 h-1 w-10 shrink-0 rounded-full bg-black/15 dark:bg-white/20 sm:hidden" />
 
@@ -197,7 +215,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <img
                       src={currentAvatarSrc}
                       alt={profile.name}
-                      className="h-14 w-14 rounded-full object-cover ring-2 ring-black/[0.06] dark:ring-white/20 shadow-sm"
+                      decoding="async"
+                      className="h-14 w-14 rounded-full object-cover ring-2 ring-black/[0.06] dark:ring-white/20"
                     />
                     <input
                       ref={fileInputRef}
@@ -260,6 +279,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           <img
                             src={preset.src}
                             alt={preset.label}
+                            decoding="async"
                             className="h-9 w-9 rounded-full object-cover"
                           />
                           {selected && (

@@ -337,6 +337,41 @@ export interface MapCardItem {
   openHours?: string;
 }
 
+export interface A2UIComponentNode {
+  id: string;
+  type:
+    | 'Card'
+    | 'Column'
+    | 'Row'
+    | 'Tabs'
+    | 'Text'
+    | 'Metric'
+    | 'KeyValue'
+    | 'List'
+    | 'Checklist'
+    | 'Table'
+    | 'Carousel'
+    | 'Chart'
+    | 'Progress'
+    | 'Image'
+    | 'Divider';
+  props: Record<string, unknown>;
+}
+
+export interface A2UICardSurface {
+  id: string;
+  surfaceId: string;
+  title: string;
+  subtitle?: string;
+  summary?: string;
+  /** When true, renders directly inline without an extra outer card frame (e.g. 2x2 metric grid or horizontal carousel). */
+  frameless?: boolean;
+  rootId: string;
+  components: Record<string, A2UIComponentNode>;
+  dataModel: Record<string, unknown>;
+  fallbackText?: string;
+}
+
 export type InteractiveCard =
   | { type: 'briefing'; data: BriefingItem }
   | { type: 'reminder'; data: ReminderItem }
@@ -344,7 +379,8 @@ export type InteractiveCard =
   | { type: 'approval'; data: ApprovalAction }
   | { type: 'file'; data: MeshFileItem }
   | { type: 'map'; data: MapCardItem }
-  | { type: 'device-action'; data: DeviceActionItem };
+  | { type: 'device-action'; data: DeviceActionItem }
+  | { type: 'a2ui'; data: A2UICardSurface };
 
 export interface ChatAttachment {
   name: string;

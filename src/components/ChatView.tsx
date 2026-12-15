@@ -55,6 +55,8 @@ import { MarkdownMessage } from './MarkdownMessage';
 import { MuseAvatarHeader } from './MuseAvatarHeader';
 import { MessageActions } from './MessageActions';
 import { ChatCardPreview } from './ChatCardPreview';
+import { A2UIReadingCard } from './A2UIReadingCard';
+import { splitAssistantMessageSegments } from '../services/a2uiProtocol';
 import { visibleAssistantText } from '../services/messagePresentation';
 import { chatMessagePresentation } from '../services/chatConnection';
 import { CenteredDialog } from './CenteredDialog';
@@ -767,6 +769,37 @@ export const ChatView: React.FC<ChatViewProps> = ({
               const isUser = msg.role === 'user';
               const presentation = chatMessagePresentation(msg);
               const displayedContent = isUser ? presentation.content : visibleAssistantText(presentation.content);
+              const assistantFlow = !isUser
+                ? splitAssistantMessageSegments(displayedContent, msg.cards)
+                : null;
+              const renderInteractiveCard = (card: NonNullable<ChatMessage['cards']>[number], key: string) =>
+                card.type === 'a2ui' ? (
+                  <A2UIReadingCard
+                    key={key}
+                    surface={card.data}
+                    serverUrl={config.serverUrl}
+                    onOpenLightbox={setLightboxImage}
+                  />
+                ) : (
+                  <ChatCardPreview
+                    key={key}
+                    card={card}
+                    onToggleSaveBriefing={onToggleSaveBriefing}
+                    onOpenBriefing={onOpenBriefing}
+                    onAskAboutBriefing={onAskAboutBriefing}
+                    onToggleReminder={onToggleReminder}
+                    onSnoozeReminder={onSnoozeReminder}
+                    onSyncReminder={onSyncReminder}
+                    onResolveApproval={onResolveApproval}
+                    onExecuteDeviceAction={onExecuteDeviceAction}
+                    onPreviewFile={onPreviewFile}
+                    onAskAboutFile={onAskAboutFile}
+                    onAskAboutMap={onAskAboutMap}
+                    serverUrl={config.serverUrl}
+                    onOpenLightbox={setLightboxImage}
+                    onShowToast={onShowToast}
+                  />
+                );
               return (
                 <motion.div
                   key={msg.id}
@@ -788,16 +821,22 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     </div>
                   ) : (
                     <div className="relay-assistant-message min-w-0">
-                      <div className="w-full min-w-0 space-y-2">
-                        {displayedContent && (
-                          <div className="chat-bubble-assistant rounded-[24px] rounded-tl-[8px] px-4.5 py-3.5 text-[var(--relay-text)]">
-                            <MarkdownMessage
-                              content={displayedContent}
-                              serverUrl={config.serverUrl}
-                              onOpenLightbox={setLightboxImage}
-                              onShowToast={onShowToast}
-                            />
-                          </div>
+                      <div className="relay-assistant-flow w-full min-w-0 space-y-3.5">
+                        {assistantFlow && assistantFlow.segments.map((seg, idx) =>
+                          seg.kind === 'markdown' ? (
+                            <div key={`${msg.id}-md-${idx}`} className="chat-bubble-assistant text-[var(--relay-text)]">
+                              <MarkdownMessage
+                                content={seg.text}
+                                serverUrl={config.serverUrl}
+                                onOpenLightbox={setLightboxImage}
+                                onShowToast={onShowToast}
+                              />
+                            </div>
+                          ) : (
+                            <div key={`${msg.id}-slot-${seg.cardIndex}`} className="relay-inline-card-slot">
+                              {renderInteractiveCard(seg.card, `${msg.id}-inline-card-${seg.cardIndex}`)}
+                            </div>
+                          )
                         )}
 
                         {msg.attachments && msg.attachments.length > 0 && (
@@ -814,28 +853,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           </div>
                         )}
 
-                        {msg.cards && msg.cards.length > 0 && (
-                          <div className="space-y-3 pt-1">
-                            {msg.cards.map((card, idx) => (
-                              <ChatCardPreview
-                                key={`${msg.id}-card-${idx}`}
-                                card={card}
-                                onToggleSaveBriefing={onToggleSaveBriefing}
-                                onOpenBriefing={onOpenBriefing}
-                                onAskAboutBriefing={onAskAboutBriefing}
-                                onToggleReminder={onToggleReminder}
-                                onSnoozeReminder={onSnoozeReminder}
-                                onSyncReminder={onSyncReminder}
-                                onResolveApproval={onResolveApproval}
-                                onExecuteDeviceAction={onExecuteDeviceAction}
-                                onPreviewFile={onPreviewFile}
-                                onAskAboutFile={onAskAboutFile}
-                                onAskAboutMap={onAskAboutMap}
-                                serverUrl={config.serverUrl}
-                                onOpenLightbox={setLightboxImage}
-                                onShowToast={onShowToast}
-                              />
-                            ))}
+                        {assistantFlow && assistantFlow.remainingCards.length > 0 && (
+                          <div className="space-y-3.5 pt-0.5">
+                            {assistantFlow.remainingCards.map(({ card, cardIndex }) =>
+                              renderInteractiveCard(card, `${msg.id}-card-${cardIndex}`)
+                            )}
                           </div>
                         )}
                         {presentation.connectionError && <div className="relay-chat-connection-notice" role="status"><span>{displayedContent ? '连接中断，已保留收到的内容' : '暂时没连上'}</span><div>
