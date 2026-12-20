@@ -165,9 +165,10 @@ test('P2 events-api connects cleanly into P3 debounce batching and stays isolate
     assert.equal(judgeCalls[0].events.length, 2);
 
     const tasksBody = (await (await fetch(http.base + '/api/cognition/tasks')).json()) as any;
-    assert.equal(tasksBody.count, 1);
-    assert.equal(tasksBody.items[0].status, 'pending');
-    assert.equal(tasksBody.items[0].shadow_note, 'shadow_mode_skipped_execution');
+    // Even a legacy task proposal cannot create a task without review in shadow mode.
+    assert.equal(tasksBody.count, 0);
+    const decisions = await (await fetch(http.base + '/api/cognition/decisions')).json();
+    assert.equal(decisions.items[0].skipped, 'shadow');
   } finally {
     await http.stop();
     await eventsApi.close();
@@ -213,7 +214,8 @@ test('permission grading: read_and_draft runs silently while external_confirm re
       mainAgentCalls.push(args);
       return { summary: `已完成：${args.task.title}` };
     },
-    judge: async () => {
+    judge: async () => ({ decision: 'review' }),
+    reviewEvent: async () => {
       step += 1;
       if (step === 1) {
         return {
@@ -302,7 +304,8 @@ test('QQ outreach enforces per-topic cooldown while allowing unrestricted sendin
     sendNotification: async payload => {
       notifications.push(payload);
     },
-    judge: async () => {
+    judge: async () => ({ decision: 'review' }),
+    reviewEvent: async () => {
       callIndex += 1;
       // Calls 1 and 2 share the same dedupe_key (after task 1 is dismissed); call 3 is a distinct topic
       const dedupeKey = callIndex <= 2 ? 'same_meeting_topic' : 'another_topic';
@@ -454,4 +457,61 @@ test('auth is fail-closed, feedback mute rules persist across restart, and OpenA
     await http.stop();
     await engine.close();
   }
+});
+
+test('a group request can be vetoed even when the screener tried to assign it to the user', async () => {
+  const event = makeEvent('b', { payload: { app: '微信', title: '科技组织群', content: '小李，请把报名表交给我' } });
+  const calls: any[] = [];
+  const engine = await createCognitionEngine({
+    directory, authorize: () => true, mode: 'active',
+    judge: () => ({ decision: 'propose_task', reason: '报名', task: { title: '报名', goal: '填表', urgency: 'high' } }),
+    getContext: () => '用户没有参加这次活动',
+    runMainAgent: input => {
+      calls.push(input);
+      return '{"decision":"ignore","reason":"他人的任务"}';
+    },
+    sendNotification: value => calls.push(value),
+  });
+  try {
+    engine.enqueueEvent(event);
+    const [result] = await engine.flushPendingBatches();
+    await engine.tick();
+    assert.equal(result.decision, 'ignore');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].phase, 'review');
+    assert.equal(calls[0].events[0].payload.content, event.payload.content);
+    assert.equal(calls[0].context, '用户没有参加这次活动');
+    assert.equal(calls[0].screeningReason, '报名');
+    assert.equal(calls[0].userConfirmed, false);
+  } finally { await engine.close(); }
+});
+
+test('review defines the actual task, preserves evidence across restart and honors silent completion', async () => {
+  const event = makeEvent('a');
+  const calls: any[] = [];
+  const options = {
+    directory, authorize: () => true, mode: 'active',
+    judge: () => ({ decision: 'review', reason: '全员会议' }),
+    reviewEvent: () => ({ decision: 'propose_task', reason: '用户需要汇报',
+      task: { title: '准备材料', goal: '草拟提纲', action_scope: 'read_and_draft' } }),
+    getContext: ({ events }: any) => events[0].payload.content,
+    runMainAgent: (input: any) => { calls.push(input); return { notify_user: false, summary: '静默准备' }; },
+    sendNotification: (input: any) => calls.push(input),
+  };
+  const first = await createCognitionEngine(options);
+  try {
+    first.enqueueEvent(event);
+    await first.flushPendingBatches();
+    assert.equal(calls.length, 0);
+  } finally { await first.close(); }
+  const second = await createCognitionEngine(options);
+  try {
+    await second.tick();
+    await second.tick();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].phase, 'execute');
+    assert.equal(calls[0].task.goal, '草拟提纲');
+    assert.equal(calls[0].context, event.payload.content);
+    assert.equal(calls[0].events[0].event_id, event.event_id);
+  } finally { await second.close(); }
 });
