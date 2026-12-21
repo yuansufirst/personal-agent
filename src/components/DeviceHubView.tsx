@@ -15,9 +15,10 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import type { DeviceCapabilityKey, DeviceContextConfig } from '../types/relay';
+import type { ChatAttachment, DeviceCapabilityKey, DeviceContextConfig } from '../types/relay';
 import {
   captureCapabilityContext,
+  clearDeviceFolder,
   clearDeviceNotifications,
   createDeviceCalendarEvent,
   getDeviceCalendarEvents,
@@ -32,7 +33,7 @@ import {
   openDeviceNotificationSettings,
   pickDeviceFolder,
   readDeviceClipboard,
-  readDeviceFileText,
+  readDeviceFolderFile,
   requestDevicePermission,
   runNativeWatchCheck,
   sendLocalDeviceNotification,
@@ -47,11 +48,12 @@ import {
   type DeviceStatusSnapshot,
   type NativeWatchDiagnostics,
 } from '../services/deviceBridge';
+import { formatFileBytes, inferMimeTypeFromName } from '../services/fileTransfer';
 
 interface DeviceHubViewProps {
   contextConfig: DeviceContextConfig;
   onUpdateContextConfig: (next: DeviceContextConfig) => void;
-  onSendContextToAgent: (promptText: string) => void;
+  onSendContextToAgent: (promptText: string, attachments?: ChatAttachment[]) => void;
   onShowToast: (msg: string) => void;
 }
 
@@ -61,12 +63,6 @@ function formatTs(ts: number): string {
     2,
     '0'
   )} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
@@ -114,10 +110,21 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
       const [p, s] = await Promise.all([getDevicePermissions(), getDeviceStatusSnapshot()]);
       setPerms(p);
       setStatusSnap(s);
-      if (p.folderLabel) setFolderLabel(p.folderLabel);
+      if (p.folderLabel) {
+        setFolderLabel(p.folderLabel);
+      }
       if (p.notifications && isNative) {
         const res = await getDeviceNotifications(15);
         setNotifications(res.notifications);
+      }
+      if (p.files && isNative) {
+        try {
+          const listed = await listDeviceFolderFiles(20);
+          setFolderLabel(listed.folderLabel || p.folderLabel || '');
+          setFolderFiles(listed.files);
+        } catch {
+          // ignore if SAF permission expired until user re-picks
+        }
       }
     } catch {
       // ignore initial read issues
@@ -172,17 +179,6 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
       if (cap === 'notifications') {
         await openDeviceNotificationSettings();
         onShowToast('请在系统设置中勾选开启「Relay 通知感知服务」，返回后刷新状态');
-        return;
-      }
-      if (cap === 'files') {
-        const res = await pickDeviceFolder();
-        if (res.granted) {
-          setPerms((prev) => ({ ...prev, files: true, folderLabel: res.folderLabel }));
-          setFolderLabel(res.folderLabel || '');
-          const listed = await listDeviceFolderFiles(30);
-          setFolderFiles(listed.files);
-          onShowToast(`已授权手机目录：${res.folderLabel || '文件夹'}`);
-        }
         return;
       }
       const res = await requestDevicePermission(cap);
@@ -319,31 +315,87 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
     }
   };
 
-  const handleLoadFiles = async () => {
-    setLoadingKey('files');
+  const handlePickFolder = async () => {
+    setLoadingKey('folder-pick');
     try {
-      const res = await listDeviceFolderFiles(30);
-      setFolderLabel(res.folderLabel);
-      setFolderFiles(res.files);
-      setPerms((prev) => ({ ...prev, files: true, folderLabel: res.folderLabel }));
-      onShowToast(`已加载目录「${res.folderLabel}」内 ${res.files.length} 项`);
+      const res = await pickDeviceFolder();
+      if (res.granted) {
+        setPerms((prev) => ({ ...prev, files: true, folderLabel: res.folderLabel }));
+        setFolderLabel(res.folderLabel || '');
+        const listed = await listDeviceFolderFiles(25);
+        setFolderLabel(listed.folderLabel || res.folderLabel || '');
+        setFolderFiles(listed.files);
+        onShowToast(`已绑定指定文件夹：${listed.folderLabel || res.folderLabel || '已授权目录'}`);
+      } else {
+        onShowToast('未选择文件夹');
+      }
     } catch (err) {
-      onShowToast(err instanceof Error ? err.message : '读取目录失败');
+      onShowToast(err instanceof Error ? err.message : '选择文件夹失败');
     } finally {
       setLoadingKey(null);
     }
   };
 
-  const handleReadAndSendFile = async (file: DeviceFileEntry) => {
-    if (file.isDirectory) {
-      onShowToast('暂支持直接读取授权根目录下的文本/笔记文件');
-      return;
-    }
-    setLoadingKey(`file-${file.documentId}`);
+  const handleLoadFolderFiles = async () => {
+    setLoadingKey('folder-list');
     try {
-      const res = await readDeviceFileText(file.uri, 65536);
-      const prompt = `我从手机本地目录读取了文件「${file.name}」${res.truncated ? '（已截取前 64KB）' : ''}，请帮我分析总结：\n\n\`\`\`\n${res.content}\n\`\`\``;
-      onSendContextToAgent(prompt);
+      const listed = await listDeviceFolderFiles(25);
+      setPerms((prev) => ({ ...prev, files: true, folderLabel: listed.folderLabel }));
+      setFolderLabel(listed.folderLabel);
+      setFolderFiles(listed.files);
+      onShowToast(`已读取指定文件夹共 ${listed.files.length} 项`);
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : '读取指定文件夹失败');
+    } finally {
+      setLoadingKey(null);
+    }
+  };
+
+  const handleClearFolder = async () => {
+    setLoadingKey('folder-clear');
+    try {
+      await clearDeviceFolder();
+      setPerms((prev) => ({ ...prev, files: false, folderLabel: '' }));
+      setFolderLabel('');
+      setFolderFiles([]);
+      onShowToast('已解除指定文件夹绑定');
+    } finally {
+      setLoadingKey(null);
+    }
+  };
+
+  const handleSendFolderFileToAgent = async (entry: DeviceFileEntry) => {
+    if (entry.isDirectory) return;
+    setLoadingKey(`folder-file-${entry.documentId}`);
+    try {
+      const res = await readDeviceFolderFile({ uri: entry.uri, filename: entry.name });
+      const mimeType = res.mimeType || inferMimeTypeFromName(res.name);
+      const sizeText = formatFileBytes(res.size || res.bytesRead);
+      if (!res.isBinary) {
+        const truncNote = res.truncated ? '\n\n[注：文件内容较长，已截断前部内容]' : '';
+        onSendContextToAgent(
+          `[手机指定文件夹 · ${res.folderLabel || folderLabel || '已授权目录'} · ${res.name}（${sizeText}）]\n${res.content || ''}${truncNote}\n\n请帮我阅读并整理这份文件。`
+        );
+        return;
+      }
+      if (!res.base64Data) {
+        throw new Error('未能读取文件内容');
+      }
+      const attachment: ChatAttachment = {
+        name: res.name.split('/').pop() || res.name,
+        mimeType,
+        size: sizeText,
+        sizeBytes: res.size || res.bytesRead,
+        base64Data: res.base64Data,
+        dataUrl:
+          mimeType.startsWith('image/') || res.base64Data.length <= 260_000
+            ? `data:${mimeType};base64,${res.base64Data}`
+            : undefined,
+      };
+      onSendContextToAgent(
+        `我从手机指定文件夹发送了「${res.name}」（${sizeText}），请查看并帮我处理。`,
+        [attachment]
+      );
     } catch (err) {
       onShowToast(err instanceof Error ? err.message : '读取文件失败');
     } finally {
@@ -368,6 +420,7 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
     label: string;
   }[] = [
     { key: 'autoSyncAppState', label: '任务与进度' },
+    { key: 'autoAttachFolder', label: '指定文件夹' },
     { key: 'autoAttachTime', label: '时间与电量' },
     { key: 'autoAttachCalendar', label: '系统日程' },
     { key: 'autoAttachClipboard', label: '剪贴板' },
@@ -445,8 +498,8 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
           {autoContextToggles.map(({ key, label }) => {
             const active =
-              key === 'autoSyncAppState'
-                ? contextConfig.autoSyncAppState !== false
+              key === 'autoSyncAppState' || key === 'autoAttachFolder'
+                ? contextConfig[key] !== false
                 : Boolean(contextConfig[key]);
             return (
               <button
@@ -482,6 +535,123 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
 
       {/* Capability Grid */}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        {/* 0. Designated Relay Folder (Direct Silent Read/Write) */}
+        <div className="mac-card rounded-3xl p-5 space-y-3.5 md:col-span-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl bg-sky-50 text-[#1B6EF3] dark:bg-sky-500/15 dark:text-sky-400">
+                <FolderOpen className="h-4 w-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <h3 className="text-sm font-semibold text-zinc-950 dark:text-zinc-50">指定文件夹</h3>
+                  {perms.files && (
+                    <span className="truncate rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400">
+                      {folderLabel || perms.folderLabel || '已授权'}
+                    </span>
+                  )}
+                </div>
+                <p className="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+                  授权后，云端助理可直接静默存文件或读取里面的文件，无需每次弹窗同意；手动保存的云端文件与图片也会优先存到这里。
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handlePickFolder()}
+                disabled={loadingKey === 'folder-pick'}
+                className="min-h-[34px] rounded-xl bg-[#1B6EF3] px-3 text-xs font-medium text-white hover:bg-blue-600 disabled:opacity-50"
+              >
+                {perms.files ? '更换文件夹' : '选择文件夹'}
+              </button>
+              {perms.files && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void handleLoadFolderFiles()}
+                    disabled={loadingKey === 'folder-list'}
+                    className="min-h-[34px] rounded-xl border border-stone-200 bg-white px-3 text-xs font-medium text-zinc-700 hover:bg-stone-50 dark:border-zinc-700 dark:bg-[#181A20] dark:text-zinc-200"
+                  >
+                    刷新文件
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleSendCapabilityToAgent(
+                        'files',
+                        '这是我手机指定文件夹里的最新文件列表，后续你可以直接通过 read_file 或 save_file 静默读写这个目录。'
+                      )
+                    }
+                    className="inline-flex min-h-[34px] items-center gap-1 rounded-xl bg-zinc-950 px-3 text-xs font-medium text-white hover:bg-zinc-800 dark:bg-[#1B6EF3]"
+                  >
+                    <span>目录发给助理</span>
+                    <ArrowUpRight className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleClearFolder()}
+                    disabled={loadingKey === 'folder-clear'}
+                    aria-label="解除文件夹绑定"
+                    className="flex h-8 w-8 items-center justify-center rounded-xl text-zinc-400 hover:bg-stone-100 hover:text-rose-600 dark:hover:bg-zinc-800"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          {perms.files ? (
+            folderFiles.filter((f) => !f.isDirectory).length > 0 ? (
+              <div className="divide-y divide-stone-100 rounded-2xl border border-stone-200/70 bg-[#F8F7F4]/70 dark:divide-zinc-800 dark:border-zinc-800 dark:bg-[#0E0F12]/70">
+                {folderFiles
+                  .filter((f) => !f.isDirectory)
+                  .slice(0, 8)
+                  .map((file) => {
+                    const busy = loadingKey === `folder-file-${file.documentId}`;
+                    return (
+                      <div
+                        key={file.documentId || file.uri}
+                        className="flex items-center justify-between gap-3 px-3.5 py-2.5"
+                      >
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <FileText className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                          <div className="min-w-0">
+                            <div className="truncate text-xs font-medium text-zinc-900 dark:text-zinc-100">
+                              {file.name}
+                            </div>
+                            <div className="mt-0.5 font-mono-tabular text-[11px] text-zinc-400">
+                              {formatFileBytes(file.size)}
+                              {file.lastModified ? ` · ${formatTs(file.lastModified)}` : ''}
+                            </div>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleSendFolderFileToAgent(file)}
+                          className="shrink-0 rounded-xl border border-stone-200 bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-700 hover:bg-stone-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-[#181A20] dark:text-zinc-200"
+                        >
+                          {busy ? '读取中…' : '发给助理'}
+                        </button>
+                      </div>
+                    );
+                  })}
+              </div>
+            ) : (
+              <div className="rounded-2xl bg-[#F8F7F4]/70 px-4 py-3 text-xs text-zinc-400 dark:bg-[#0E0F12]/60">
+                指定文件夹当前为空。你可以把要让助理看的文件放进来，或让助理直接把生成的文件/图片保存到这里。
+              </div>
+            )
+          ) : (
+            <div className="rounded-2xl bg-[#F8F7F4]/70 px-4 py-3 text-xs text-zinc-400 dark:bg-[#0E0F12]/60">
+              建议在手机里新建一个专属文件夹（如 Documents/Relay）并选择授权，一次授权后即可长期免确认读写。
+            </div>
+          )}
+        </div>
+
         {/* 1. Clipboard */}
         <div className="mac-card rounded-3xl p-5 flex flex-col justify-between space-y-3.5">
           <div>
@@ -947,79 +1117,7 @@ export const DeviceHubView: React.FC<DeviceHubViewProps> = ({
             </button>
           </div>
         </div>
-
-        {/* 7. Android Filesystem (SAF) */}
-        <div className="mac-card rounded-3xl p-5 space-y-3.5 md:col-span-2">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5">
-              <div className="flex h-9 w-9 items-center justify-center rounded-2xl bg-amber-50 text-amber-600 dark:bg-amber-500/15 dark:text-amber-400">
-                <FolderOpen className="h-4 w-4" />
-              </div>
-              <div>
-                <h3 className="text-sm font-semibold text-zinc-950 dark:text-zinc-50">文件目录</h3>
-                {folderLabel && <p className="text-[11px] text-zinc-400">{folderLabel}</p>}
-              </div>
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => void handleRequestPerm('files')}
-                className="min-h-[34px] rounded-xl bg-[#1B6EF3] px-3 text-xs font-medium text-white hover:bg-blue-600"
-              >
-                {perms.files ? '更换目录' : '选择手机文件夹'}
-              </button>
-              {perms.files && (
-                <button
-                  type="button"
-                  onClick={() => void handleLoadFiles()}
-                  className="min-h-[34px] rounded-xl border border-stone-200 bg-white px-3 text-xs font-medium text-zinc-700 hover:bg-stone-50 dark:border-zinc-700 dark:bg-[#181A20] dark:text-zinc-200"
-                >
-                  浏览文件
-                </button>
-              )}
-            </div>
-          </div>
-
-          {folderFiles.length > 0 && (
-            <div className="divide-y divide-stone-100 rounded-2xl border border-stone-200/70 bg-[#F8F7F4]/70 dark:divide-zinc-800 dark:border-zinc-800 dark:bg-[#0E0F12]/70">
-              {folderFiles.slice(0, 8).map((f) => (
-                <div
-                  key={f.documentId}
-                  className="flex items-center justify-between gap-3 px-3.5 py-2.5"
-                >
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    {f.isDirectory ? (
-                      <FolderOpen className="h-4 w-4 shrink-0 text-amber-500" />
-                    ) : (
-                      <FileText className="h-4 w-4 shrink-0 text-zinc-400" />
-                    )}
-                    <div className="min-w-0">
-                      <div className="truncate text-xs font-medium text-zinc-900 dark:text-zinc-100">
-                        {f.name}
-                      </div>
-                      <div className="font-mono-tabular text-[11px] text-zinc-400">
-                        {f.isDirectory ? '文件夹' : formatBytes(f.size)} · {formatTs(f.lastModified)}
-                      </div>
-                    </div>
-                  </div>
-                  {!f.isDirectory && (
-                    <button
-                      type="button"
-                      onClick={() => void handleReadAndSendFile(f)}
-                      disabled={loadingKey === `file-${f.documentId}`}
-                      className="shrink-0 rounded-xl px-2.5 py-1.5 text-xs font-medium text-[#1B6EF3] hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-950/40"
-                    >
-                      发给助理
-                    </button>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
       </div>
-
-
     </div>
   );
 };

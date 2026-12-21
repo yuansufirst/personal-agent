@@ -4,6 +4,7 @@ import remarkGfm from 'remark-gfm';
 import { Check, Copy, Download, Loader2 } from 'lucide-react';
 import { CloudImage } from './CloudMedia';
 import {
+  extractCloudFilePath,
   isLikelyDownloadableLink,
   resolveCloudFileUrl,
   saveAttachmentToLocalDevice,
@@ -12,6 +13,7 @@ import {
 interface MarkdownMessageProps {
   content: string;
   serverUrl?: string;
+  sessionId?: string;
   onOpenLightbox?: (img: { src: string; name: string }) => void;
   onShowToast?: (msg: string) => void;
 }
@@ -53,18 +55,24 @@ const MarkdownLink: React.FC<{
   href?: string;
   children: React.ReactNode;
   serverUrl?: string;
+  sessionId?: string;
   onShowToast?: (msg: string) => void;
-}> = ({ href, children, serverUrl, onShowToast }) => {
+}> = ({ href, children, serverUrl, sessionId, onShowToast }) => {
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
 
-  const resolvedHref = resolveCloudFileUrl(href, serverUrl);
-  const downloadable = isLikelyDownloadableLink(resolvedHref);
+  const cloudFilePath = extractCloudFilePath(href);
+  const resolvedHref = cloudFilePath ? '' : resolveCloudFileUrl(href, serverUrl);
+  const downloadable = Boolean(cloudFilePath) || isLikelyDownloadableLink(resolvedHref || href || '');
 
   const guessFilename = (): string => {
     const label = typeof children === 'string' ? children.trim() : '';
     if (label && /\.[a-z0-9]{1,8}$/i.test(label) && !label.includes('/')) {
       return label;
+    }
+    if (cloudFilePath) {
+      const leaf = cloudFilePath.split('/').filter(Boolean).pop();
+      if (leaf) return leaf;
     }
     try {
       const parsed = new URL(resolvedHref);
@@ -79,14 +87,16 @@ const MarkdownLink: React.FC<{
   const handleDownload = async (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    if (saving || !resolvedHref) return;
+    if (saving || (!resolvedHref && !cloudFilePath)) return;
     setSaving(true);
     try {
       const res = await saveAttachmentToLocalDevice(
         {
           name: guessFilename(),
           dataUrl: resolvedHref.startsWith('data:') ? resolvedHref : undefined,
-          url: !resolvedHref.startsWith('data:') ? resolvedHref : undefined,
+          url: resolvedHref && !resolvedHref.startsWith('data:') ? resolvedHref : undefined,
+          filePath: cloudFilePath,
+          sessionId,
         },
         serverUrl
       );
@@ -101,14 +111,23 @@ const MarkdownLink: React.FC<{
   };
 
   const isDataUrl = resolvedHref.startsWith('data:');
+  const isDirectCloudDownload =
+    isDataUrl ||
+    Boolean(cloudFilePath) ||
+    Boolean(
+      serverUrl &&
+        resolvedHref &&
+        resolvedHref.startsWith(serverUrl.trim().replace(/\/+$/, '')) &&
+        downloadable
+    );
 
   return (
     <span className="inline-flex flex-wrap items-center gap-1.5 align-baseline">
       <a
-        href={isDataUrl ? undefined : resolvedHref || href}
-        target={isDataUrl ? undefined : '_blank'}
-        rel={isDataUrl ? undefined : 'noopener noreferrer'}
-        onClick={isDataUrl ? (e) => void handleDownload(e) : undefined}
+        href={isDirectCloudDownload ? undefined : resolvedHref || href}
+        target={isDirectCloudDownload ? undefined : '_blank'}
+        rel={isDirectCloudDownload ? undefined : 'noopener noreferrer'}
+        onClick={isDirectCloudDownload ? (e) => void handleDownload(e) : undefined}
         className="cursor-pointer font-medium text-[#1B6EF3] underline decoration-[#1B6EF3]/30 underline-offset-4 transition-colors hover:decoration-[#1B6EF3] dark:text-blue-400"
       >
         {children}
@@ -139,7 +158,7 @@ function safeUrlTransform(url: string): string {
   const trimmed = (url || '').trim();
   if (!trimmed) return '';
   if (/^(javascript|vbscript):/i.test(trimmed)) return '';
-  if (/^(https?:|mailto:|tel:|data:image\/|data:application\/|data:text\/|data:audio\/|data:video\/|blob:|\/|#|\.)/i.test(trimmed)) {
+  if (/^(https?:|mailto:|tel:|file:|data:image\/|data:application\/|data:text\/|data:audio\/|data:video\/|blob:|\/|#|\.)/i.test(trimmed)) {
     return trimmed;
   }
   return trimmed;
@@ -148,6 +167,7 @@ function safeUrlTransform(url: string): string {
 export const MarkdownMessage: React.FC<MarkdownMessageProps> = React.memo(({
   content,
   serverUrl,
+  sessionId,
   onOpenLightbox,
   onShowToast,
 }) => {
@@ -186,19 +206,29 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = React.memo(({
             </blockquote>
           ),
           hr: () => <hr className="my-5 border-black/[0.08] dark:border-white/[0.09]" />,
-          img: ({ src, alt }) => (
-            <span className="my-2.5 block">
-              <CloudImage
-                src={src}
-                alt={alt || '图片'}
-                serverUrl={serverUrl}
-                onOpenLightbox={onOpenLightbox}
-                onShowToast={onShowToast}
-              />
-            </span>
-          ),
+          img: ({ src, alt }) => {
+            const cloudPath = extractCloudFilePath(src);
+            return (
+              <span className="my-2.5 block">
+                <CloudImage
+                  src={cloudPath ? undefined : src}
+                  filePath={cloudPath}
+                  sessionId={sessionId}
+                  alt={alt || '图片'}
+                  serverUrl={serverUrl}
+                  onOpenLightbox={onOpenLightbox}
+                  onShowToast={onShowToast}
+                />
+              </span>
+            );
+          },
           a: ({ href, children }) => (
-            <MarkdownLink href={href} serverUrl={serverUrl} onShowToast={onShowToast}>
+            <MarkdownLink
+              href={href}
+              serverUrl={serverUrl}
+              sessionId={sessionId}
+              onShowToast={onShowToast}
+            >
               {children}
             </MarkdownLink>
           ),

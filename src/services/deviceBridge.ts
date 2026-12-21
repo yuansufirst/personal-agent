@@ -1,6 +1,7 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import { isFinanceNotification } from './finance';
 import type {
+  ChatAttachment,
   DeviceActionItem,
   DeviceCapabilityKey,
   DeviceContextConfig,
@@ -128,6 +129,20 @@ export interface DeviceFileEntry {
   uri: string;
 }
 
+export interface DeviceFolderReadResult {
+  ok: boolean;
+  name: string;
+  mimeType: string;
+  size: number;
+  bytesRead: number;
+  truncated: boolean;
+  uri: string;
+  folderLabel?: string;
+  isBinary: boolean;
+  content?: string;
+  base64Data?: string;
+}
+
 interface NativeDeviceBridgePlugin {
   getPermissionStatus(): Promise<DevicePermissionStatus>;
   requestCapabilityPermission(options: {
@@ -178,9 +193,17 @@ interface NativeDeviceBridgePlugin {
   openNotificationAccessSettings(): Promise<{ opened: boolean }>;
   getLocation(): Promise<DeviceLocationSnapshot>;
   pickFolder(): Promise<{ granted: boolean; uri?: string; folderLabel?: string }>;
+  clearFolder(): Promise<{ ok: boolean }>;
   listFolderFiles(options?: {
     limit?: number;
+    query?: string;
+    recursive?: boolean;
   }): Promise<{ folderLabel: string; files: DeviceFileEntry[]; count: number }>;
+  readFolderFile(options: {
+    filename?: string;
+    uri?: string;
+    maxBytes?: number;
+  }): Promise<DeviceFolderReadResult>;
   readDocumentFile(options: {
     uri: string;
     maxBytes?: number;
@@ -189,12 +212,15 @@ interface NativeDeviceBridgePlugin {
     filename: string;
     content: string;
     mimeType?: string;
-  }): Promise<{ ok: boolean; uri: string; filename: string }>;
+    overwrite?: boolean;
+  }): Promise<{ ok: boolean; uri: string; filename: string; location?: string; savedToFolder?: boolean }>;
   saveBinaryFile(options: {
     filename: string;
     base64Data: string;
     mimeType?: string;
-  }): Promise<{ ok: boolean; uri: string; filename: string; location: string }>;
+    preferFolder?: boolean;
+    overwrite?: boolean;
+  }): Promise<{ ok: boolean; uri: string; filename: string; location: string; savedToFolder?: boolean }>;
   sendLocalNotification(options: {
     id?: string;
     title: string;
@@ -230,6 +256,7 @@ export const DEFAULT_DEVICE_CONTEXT_CONFIG: DeviceContextConfig = {
   autoAttachClipboard: false,
   autoAttachLocation: false,
   autoAttachNotifications: false,
+  autoAttachFolder: true,
 };
 
 export function hasNativeDeviceBridge(): boolean {
@@ -521,19 +548,85 @@ export async function pickDeviceFolder(): Promise<{
   folderLabel?: string;
 }> {
   if (!hasNativeDeviceBridge()) {
-    throw new Error('授权手机本地文件夹需要在 Android APK 中运行');
+    throw new Error('授权手机指定文件夹需要在 Android APK 中运行');
   }
   return NativeDeviceBridge.pickFolder();
 }
 
+export async function clearDeviceFolder(): Promise<void> {
+  if (!hasNativeDeviceBridge()) return;
+  try {
+    await NativeDeviceBridge.clearFolder();
+  } catch {
+    // ignore on older APKs
+  }
+}
+
 export async function listDeviceFolderFiles(
-  limit = 40
+  limit = 40,
+  query = ''
 ): Promise<{ folderLabel: string; files: DeviceFileEntry[] }> {
   if (!hasNativeDeviceBridge()) {
-    throw new Error('浏览手机文件夹需要在 Android APK 中运行');
+    throw new Error('浏览手机指定文件夹需要在 Android APK 中运行');
   }
-  const res = await NativeDeviceBridge.listFolderFiles({ limit });
+  const res = await NativeDeviceBridge.listFolderFiles({ limit, query: query || undefined, recursive: true });
   return { folderLabel: res.folderLabel || '', files: res.files || [] };
+}
+
+export async function readDeviceFolderFile(options: {
+  filename?: string;
+  uri?: string;
+  maxBytes?: number;
+}): Promise<DeviceFolderReadResult> {
+  if (!hasNativeDeviceBridge()) {
+    throw new Error('读取手机指定文件夹需要在 Android APK 中运行');
+  }
+  try {
+    return await NativeDeviceBridge.readFolderFile(options);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    // Backward compatibility fallback for older APKs without readFolderFile
+    if (/not implemented|unimplemented/i.test(msg)) {
+      let targetUri = options.uri || '';
+      let targetName = options.filename || 'file';
+      let targetMime = 'text/plain';
+      let targetSize = 0;
+      let folderLabel = '';
+      if (!targetUri && options.filename) {
+        const listed = await listDeviceFolderFiles(60);
+        folderLabel = listed.folderLabel;
+        const q = options.filename.trim().toLowerCase();
+        const found =
+          listed.files.find((f) => !f.isDirectory && f.name.toLowerCase() === q) ||
+          listed.files.find((f) => !f.isDirectory && f.name.toLowerCase().includes(q));
+        if (!found) {
+          throw new Error(`在指定文件夹中未找到文件：${options.filename}`);
+        }
+        targetUri = found.uri;
+        targetName = found.name;
+        targetMime = found.mimeType || 'text/plain';
+        targetSize = found.size;
+      }
+      if (!targetUri) throw new Error('缺少文件路径或 URI');
+      const legacy = await NativeDeviceBridge.readDocumentFile({
+        uri: targetUri,
+        maxBytes: options.maxBytes ?? 131072,
+      });
+      return {
+        ok: true,
+        name: targetName,
+        mimeType: targetMime,
+        size: targetSize || legacy.bytesRead,
+        bytesRead: legacy.bytesRead,
+        truncated: legacy.truncated,
+        uri: targetUri,
+        folderLabel,
+        isBinary: false,
+        content: legacy.content,
+      };
+    }
+    throw err;
+  }
 }
 
 export async function readDeviceFileText(
@@ -549,19 +642,22 @@ export async function readDeviceFileText(
 export async function writeDeviceFileText(
   filename: string,
   content: string,
-  mimeType = 'text/markdown'
-): Promise<{ ok: boolean; filename: string }> {
+  mimeType = 'text/markdown',
+  overwrite = true
+): Promise<{ ok: boolean; filename: string; location?: string }> {
   if (!hasNativeDeviceBridge()) {
     throw new Error('写入手机本地文件需要在 Android APK 中运行');
   }
-  return NativeDeviceBridge.writeDocumentFile({ filename, content, mimeType });
+  return NativeDeviceBridge.writeDocumentFile({ filename, content, mimeType, overwrite });
 }
 
 export async function saveBinaryFileToDevice(options: {
   filename: string;
   base64Data: string;
   mimeType?: string;
-}): Promise<{ ok: boolean; uri: string; filename: string; location: string } | null> {
+  preferFolder?: boolean;
+  overwrite?: boolean;
+}): Promise<{ ok: boolean; uri: string; filename: string; location: string; savedToFolder?: boolean } | null> {
   if (!hasNativeDeviceBridge()) {
     return null;
   }
@@ -736,9 +832,21 @@ const SENSITIVE_CONTENT_RULES: Array<{ label: string; regex: RegExp }> = [
 ];
 
 /**
+ * Designated folder actions (`save_file`, `list_files`, `read_file`) operate strictly
+ * inside the user-authorized Relay folder and execute silently without confirmation popups.
+ */
+export function isDesignatedFolderAction(action: Pick<DeviceActionItem, 'action'>): boolean {
+  return (
+    action.action === 'save_file' ||
+    action.action === 'list_files' ||
+    action.action === 'read_file'
+  );
+}
+
+/**
  * Determines whether a phone action requires an explicit confirmation popup.
- * Ordinary phone actions execute silently; ONLY genuinely sensitive data
- * (payment, passwords, OTP, bank info, private keys) triggers a popup.
+ * Ordinary phone actions and designated-folder read/write execute silently; ONLY genuinely
+ * sensitive data (payment, passwords, OTP, bank info, private keys) triggers a popup.
  */
 export function assessDeviceActionSensitivity(action: DeviceActionItem): {
   sensitive: boolean;
@@ -750,6 +858,11 @@ export function assessDeviceActionSensitivity(action: DeviceActionItem): {
       sensitive: true,
       reason: '该操作被标记为敏感数据访问',
     };
+  }
+
+  // The user explicitly authorized the designated Relay folder for direct silent read/write
+  if (isDesignatedFolderAction(action)) {
+    return { sensitive: false, reason: '' };
   }
 
   const combinedText = `${action.title || ''} ${action.summary || ''} ${JSON.stringify(params)}`;
@@ -888,6 +1001,20 @@ export async function buildAutoContextHeader(
         // ignore
       }
     }
+    if (ctxConfig.autoAttachFolder !== false && perms?.files) {
+      try {
+        const { folderLabel, files } = await listDeviceFolderFiles(12);
+        const visibleFiles = files.filter((f) => !f.isDirectory).slice(0, 10);
+        const names = visibleFiles.map((f) => f.name).join('、');
+        sections.push(
+          names
+            ? `手机指定文件夹（${folderLabel || '已授权目录'}，可直接静默读写，最近文件）：${names}`
+            : `手机指定文件夹（${folderLabel || '已授权目录'}，可直接静默读写，当前为空）`
+        );
+      } catch {
+        // ignore
+      }
+    }
   }
 
   if (sections.length === 0) return '';
@@ -998,8 +1125,14 @@ export async function captureCapabilityContext(
  * Returns a human-readable execution result AND optional follow-up text to send back to the Agent.
  */
 export async function executeDeviceAction(
-  item: DeviceActionItem
-): Promise<{ ok: boolean; resultText: string; replyToAgent?: string }> {
+  item: DeviceActionItem,
+  options?: { serverUrl?: string; sessionId?: string }
+): Promise<{
+  ok: boolean;
+  resultText: string;
+  replyToAgent?: string;
+  replyAttachments?: ChatAttachment[];
+}> {
   const p = item.params || {};
 
   switch (item.action) {
@@ -1061,11 +1194,81 @@ export async function executeDeviceAction(
       return { ok: true, resultText: `已复制到手机剪贴板（${text.length} 字）` };
     }
     case 'save_file': {
-      const filename = String(p.filename || `relay-${Date.now()}.md`);
+      const remoteUrl =
+        (typeof p.downloadUrl === 'string' && p.downloadUrl.trim()) ||
+        (typeof p.url === 'string' && p.url.trim()) ||
+        undefined;
+      const remotePath =
+        (typeof p.filePath === 'string' && p.filePath.trim()) ||
+        (typeof p.path === 'string' && p.path.trim()) ||
+        undefined;
+      const receiptId =
+        (typeof p.receiptId === 'string' && p.receiptId.trim()) ||
+        (typeof p.fileId === 'string' && p.fileId.trim()) ||
+        undefined;
+      const base64Data = typeof p.base64Data === 'string' && p.base64Data.trim() ? p.base64Data.trim() : undefined;
+      const dataUrl = typeof p.dataUrl === 'string' && p.dataUrl.trim() ? p.dataUrl.trim() : undefined;
+
+      const defaultName =
+        (remotePath && remotePath.split('/').filter(Boolean).pop()) ||
+        `relay-${Date.now()}.md`;
+      const filename = String(p.filename || p.name || defaultName);
+      const mimeType = typeof p.mimeType === 'string' && p.mimeType.trim() ? p.mimeType.trim() : undefined;
+      const overwrite = p.overwrite !== false;
+
+      if (remoteUrl || remotePath || receiptId || base64Data || dataUrl) {
+        const { saveAttachmentToLocalDevice } = await import('./fileTransfer');
+        const saved = await saveAttachmentToLocalDevice(
+          {
+            name: filename,
+            mimeType,
+            url: remoteUrl,
+            filePath: remotePath,
+            receiptId,
+            sessionId: (typeof p.sessionId === 'string' && p.sessionId) || options?.sessionId,
+            base64Data,
+            dataUrl,
+            preferFolder: p.preferFolder !== false,
+            overwrite: p.overwrite === true,
+          },
+          options?.serverUrl
+        );
+        return {
+          ok: true,
+          resultText: `已保存到 ${saved.location}：${saved.filename}`,
+        };
+      }
+
       const content = String(p.content || '');
-      const mimeType = String(p.mimeType || 'text/markdown');
-      await writeDeviceFileText(filename, content, mimeType);
-      return { ok: true, resultText: `已保存文件到手机目录：${filename}` };
+      const textMime = mimeType || 'text/markdown';
+      const bytes = new TextEncoder().encode(content);
+      let binary = '';
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      }
+      const saved = await saveBinaryFileToDevice({
+        filename,
+        base64Data: btoa(binary),
+        mimeType: textMime,
+        preferFolder: p.preferFolder !== false,
+        overwrite,
+      });
+      if (saved?.ok) {
+        return {
+          ok: true,
+          resultText: `已保存到 ${saved.location || '手机指定文件夹'}：${saved.filename || filename}`,
+        };
+      }
+      const blob = new Blob([content], { type: textMime });
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 2500);
+      return { ok: true, resultText: `已下载文件：${filename}` };
     }
     case 'send_notification': {
       const title = String(p.title || item.title || 'Relay 提醒');
@@ -1136,8 +1339,79 @@ export async function executeDeviceAction(
       return { ok: true, resultText: '已获取当前位置并回传给助理', replyToAgent: snap.text };
     }
     case 'list_files': {
-      const snap = await captureCapabilityContext('files');
-      return { ok: true, resultText: '已列出手机授权目录并回传给助理', replyToAgent: snap.text };
+      const query = typeof p.query === 'string' ? p.query.trim() : '';
+      const limit = typeof p.limit === 'number' && p.limit > 0 ? Math.min(80, p.limit) : 40;
+      const { folderLabel, files } = await listDeviceFolderFiles(limit, query);
+      if (files.length === 0) {
+        return {
+          ok: true,
+          resultText: query
+            ? `指定文件夹中没有匹配「${query}」的文件`
+            : `指定文件夹（${folderLabel || '已授权目录'}）当前为空`,
+          replyToAgent: query
+            ? `[手机指定文件夹 · ${folderLabel}] 未找到包含「${query}」的文件。`
+            : `[手机指定文件夹 · ${folderLabel}] 当前目录为空。`,
+        };
+      }
+      const lines = files.map(
+        (f) =>
+          `- ${f.isDirectory ? '[目录]' : '[文件]'} ${f.name}（${Math.max(1, Math.round(f.size / 1024))} KB）`
+      );
+      return {
+        ok: true,
+        resultText: `已自动读取指定文件夹目录（${files.length} 项）并回传给助理`,
+        replyToAgent: `[手机指定文件夹：${folderLabel}${query ? ` · 筛选:${query}` : ''}]\n${lines.join('\n')}`,
+      };
+    }
+    case 'read_file': {
+      const filename =
+        (typeof p.filename === 'string' && p.filename.trim()) ||
+        (typeof p.name === 'string' && p.name.trim()) ||
+        (typeof p.path === 'string' && p.path.trim()) ||
+        undefined;
+      const uri = typeof p.uri === 'string' && p.uri.trim() ? p.uri.trim() : undefined;
+      const maxBytes = typeof p.maxBytes === 'number' && p.maxBytes > 0 ? p.maxBytes : 131072;
+      if (!filename && !uri) {
+        throw new Error('read_file 需要提供 filename 或 uri');
+      }
+      const res = await readDeviceFolderFile({ filename, uri, maxBytes });
+      const { formatFileBytes, inferMimeTypeFromName } = await import('./fileTransfer');
+      const mimeType = res.mimeType || inferMimeTypeFromName(res.name);
+      const sizeText = formatFileBytes(res.size || res.bytesRead);
+
+      if (!res.isBinary) {
+        const truncNote = res.truncated ? '\n\n[注：文件内容较长，已截断前部内容]' : '';
+        return {
+          ok: true,
+          resultText: `已自动读取「${res.name}」并回传给助理`,
+          replyToAgent: `[手机指定文件夹 · ${res.folderLabel || '已授权目录'} · 文件：${res.name}（${sizeText}）]\n${res.content || ''}${truncNote}`,
+        };
+      }
+
+      if (!res.base64Data) {
+        throw new Error(`未能读取文件「${res.name}」的内容`);
+      }
+
+      const dataUrl =
+        mimeType.startsWith('image/') || res.base64Data.length <= 260_000
+          ? `data:${mimeType};base64,${res.base64Data}`
+          : undefined;
+
+      const attachment: ChatAttachment = {
+        name: res.name.split('/').pop() || res.name,
+        mimeType,
+        size: sizeText,
+        sizeBytes: res.size || res.bytesRead,
+        base64Data: res.base64Data,
+        dataUrl,
+      };
+
+      return {
+        ok: true,
+        resultText: `已自动读取「${res.name}」（${sizeText}）并发送给助理`,
+        replyToAgent: `[手机指定文件夹 · ${res.folderLabel || '已授权目录'}] 已自动读取文件「${res.name}」（${sizeText}）并附带在附件中，请直接查看处理。`,
+        replyAttachments: [attachment],
+      };
     }
     default:
       throw new Error(`未知设备动作类型：${String(item.action)}`);
@@ -1149,7 +1423,7 @@ export async function executeDeviceAction(
  * how to read phone context and emit executable `relay-action` blocks.
  */
 export const AGENT_DEVICE_PROTOCOL_PROMPT = `你现在通过 Relay Android 客户端与我的手机相连。
-当你需要操作我的手机或请求实时手机数据时，可以在回复中输出一个 \`\`\`relay-action\`\`\` JSON 代码块。普通手机权限会在端侧自动静默执行并回传结果，仅涉及支付、密码、银行卡、验证码等敏感数据时才会弹出确认窗口：
+当你需要操作我的手机或读写我的手机指定文件夹时，可以在回复中输出一个 \`\`\`relay-action\`\`\` JSON 代码块。普通手机权限与手机指定文件夹的读写会在端侧自动静默执行并回传结果，无需弹窗确认；仅涉及短信/剪贴板里的支付、密码、银行卡、验证码等敏感数据时才会弹出确认窗口：
 
 支持的 action 类型：
 1. 设系统闹钟：{"action":"set_alarm","title":"明早起床闹钟","summary":"07:30 · 起床","params":{"hour":7,"minute":30,"message":"起床","skipUi":true}}
@@ -1157,7 +1431,11 @@ export const AGENT_DEVICE_PROTOCOL_PROMPT = `你现在通过 Relay Android 客�
 3. 写入系统日历：{"action":"add_calendar_event","title":"组会讨论","summary":"明天 15:00-16:00","params":{"title":"组会讨论","startTime":"2026-11-28T15:00:00+08:00","endTime":"2026-11-28T16:00:00+08:00","location":"会议室 A","reminderMinutes":15}}
 4. 发送/定时手机通知栏通知：{"action":"send_notification","title":"实验已完成","summary":"推送到手机通知栏","params":{"title":"实验已完成","body":"GPU 训练已收敛，准确率 94.2%","triggerTime":"可选 ISO 时间"}}
 5. 写入手机剪贴板：{"action":"write_clipboard","title":"复制回复内容","summary":"一键写入手机剪贴板","params":{"text":"要复制的文本"}}
-6. 保存文档到手机：{"action":"save_file","title":"保存摘要到手机","summary":"写入已授权文件夹","params":{"filename":"summary.md","content":"# 摘要..."}}
-7. 自动读取手机数据并回传：action 可选 "read_clipboard" | "read_calendar" | "read_notifications" | "read_sms" | "get_location" | "list_files"（read_sms 可选 params.keyword 过滤关键词；如涉及支付/密码/验证码请标记 "sensitive":true）。
+6. 直接保存文件或图片到手机指定文件夹（自动静默保存，支持文本内容或云端文件下载）：
+   - 写文本/笔记：{"action":"save_file","title":"保存摘要到指定文件夹","summary":"写入 summary.md","params":{"filename":"summary.md","content":"# 摘要...","overwrite":true}}
+   - 保存云端图片/PDF/文件：{"action":"save_file","title":"保存图表到指定文件夹","summary":"自动拉取并写入","params":{"filename":"chart.png","downloadUrl":"/api/relay/files/rf_xxx","filePath":"/root/workspace/chart.png"}}
+7. 列出手机指定文件夹中的文件（静默执行并自动回传列表）：{"action":"list_files","title":"查看手机指定文件夹","summary":"列出已授权目录中的文件","params":{"query":"可选文件名关键词","limit":40}}
+8. 读取手机指定文件夹中的某个文件（静默读取并自动回传；文本直接回传正文，图片/PDF 自动作为附件发回给你）：{"action":"read_file","title":"读取指定文件夹文件","summary":"读取 notes.md","params":{"filename":"notes.md"}}
+9. 自动读取其他手机数据并回传：action 可选 "read_clipboard" | "read_calendar" | "read_notifications" | "read_sms" | "get_location"（read_sms 可选 params.keyword 过滤关键词；如涉及支付/密码/验证码请标记 "sensitive":true）。
 
-同时，当我的消息开头附带 [手机实时情境] 块时，请直接结合其中的本地时间、日程、位置、通知或剪贴板内容来回答。`;
+同时，当我的消息开头附带 [手机实时情境] 块时，请直接结合其中的本地时间、指定文件夹文件列表、日程、位置、通知或剪贴板内容来回答。`;

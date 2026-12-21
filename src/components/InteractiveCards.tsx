@@ -81,10 +81,11 @@ interface InteractiveCardRendererProps {
   onSyncReminder: (item: ReminderItem) => void;
   onResolveApproval: (actionId: string, decision: 'approved' | 'rejected') => void;
   onExecuteDeviceAction?: (action: DeviceActionItem) => void;
-  onPreviewFile: (file: MeshFileItem) => void;
+  onPreviewFile?: (file: MeshFileItem) => void;
   onAskAboutFile: (file: MeshFileItem) => void;
   onAskAboutMap?: (item: MapCardItem) => void;
   serverUrl?: string;
+  sessionId?: string;
   onOpenLightbox?: (img: { src: string; name: string }) => void;
   onShowToast?: (msg: string) => void;
 }
@@ -105,10 +106,10 @@ export const InteractiveCardRenderer: React.FC<InteractiveCardRendererProps> = (
   onSyncReminder,
   onResolveApproval,
   onExecuteDeviceAction,
-  onPreviewFile,
   onAskAboutFile,
   onAskAboutMap,
   serverUrl,
+  sessionId,
   onOpenLightbox,
   onShowToast,
 }) => {
@@ -121,7 +122,9 @@ export const InteractiveCardRenderer: React.FC<InteractiveCardRendererProps> = (
       <A2UIReadingCard
         surface={card.data}
         serverUrl={serverUrl}
+        sessionId={sessionId}
         onOpenLightbox={onOpenLightbox}
+        onShowToast={onShowToast}
         inDialog
       />
     );
@@ -486,7 +489,7 @@ export const InteractiveCardRenderer: React.FC<InteractiveCardRendererProps> = (
               ? MapPin
               : item.action === 'read_notifications' || item.action === 'send_notification'
                 ? Bell
-                : item.action === 'save_file' || item.action === 'list_files'
+                : item.action === 'save_file' || item.action === 'list_files' || item.action === 'read_file'
                   ? FolderOpen
                   : Smartphone;
 
@@ -554,19 +557,23 @@ export const InteractiveCardRenderer: React.FC<InteractiveCardRendererProps> = (
   // File card
   const file = card.data;
   const fileMeta = getFileTypeMeta(file.name, file.mimeType || '');
+  const inlineDataUrl =
+    file.dataUrl ||
+    (file.base64Data
+      ? `data:${file.mimeType || 'application/octet-stream'};base64,${file.base64Data}`
+      : undefined);
   const isImageFile = isImageAttachment({
     name: file.name,
     mimeType: file.mimeType || '',
-    dataUrl: file.dataUrl,
+    dataUrl: inlineDataUrl,
     url: file.downloadUrl,
   });
+  const hasRemoteSource = Boolean(file.downloadUrl || file.receiptId || file.path);
   const canDownloadFile = Boolean(
-    file.dataUrl ||
+    inlineDataUrl ||
       file.base64Data ||
-      file.downloadUrl ||
-      file.receiptId ||
-      file.previewText ||
-      (file.path && file.path.startsWith('/'))
+      hasRemoteSource ||
+      file.previewText
   );
 
   const handleDownloadFile = async () => {
@@ -577,11 +584,12 @@ export const InteractiveCardRenderer: React.FC<InteractiveCardRendererProps> = (
         {
           name: file.name,
           mimeType: file.mimeType,
-          dataUrl: file.dataUrl,
+          dataUrl: inlineDataUrl,
           base64Data: file.base64Data,
-          textContent: file.previewText,
+          textContent: !hasRemoteSource ? file.previewText : undefined,
           url: file.downloadUrl,
           receiptId: file.receiptId,
+          sessionId,
           filePath: file.path,
         },
         serverUrl
@@ -640,11 +648,12 @@ export const InteractiveCardRenderer: React.FC<InteractiveCardRendererProps> = (
         </div>
       </div>
 
-      {isImageFile && (file.dataUrl || file.downloadUrl || file.receiptId) && (
+      {isImageFile && (inlineDataUrl || hasRemoteSource) && (
         <div className="mt-3">
           <CloudImage
-            src={file.dataUrl || file.downloadUrl}
+            src={inlineDataUrl || file.downloadUrl}
             receiptId={file.receiptId}
+            sessionId={sessionId}
             filePath={file.path}
             alt={file.name}
             serverUrl={serverUrl}
@@ -653,6 +662,12 @@ export const InteractiveCardRenderer: React.FC<InteractiveCardRendererProps> = (
             onShowToast={onShowToast}
           />
         </div>
+      )}
+
+      {expanded && file.previewText && (
+        <pre className="mt-3 max-h-48 overflow-auto whitespace-pre-wrap rounded-xl border border-black/[0.06] bg-zinc-50 p-3 font-mono-tabular text-xs leading-relaxed text-[var(--relay-text-muted)] dark:border-white/10 dark:bg-zinc-900/70">
+          {file.previewText}
+        </pre>
       )}
 
       <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[var(--relay-tile-border)] pt-3">
@@ -673,13 +688,15 @@ export const InteractiveCardRenderer: React.FC<InteractiveCardRendererProps> = (
             <span>{downloadedFile ? '已保存' : '下载保存到手机'}</span>
           </button>
         )}
-        <button
-          type="button"
-          onClick={() => onPreviewFile(file)}
-          className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-black/[0.09] bg-zinc-50 px-3.5 py-1.5 text-xs font-medium text-[var(--relay-text)] transition-colors hover:bg-zinc-100 whitespace-nowrap shrink-0 dark:border-white/15 dark:bg-white/6 dark:hover:bg-white/12"
-        >
-          <span>预览内容</span>
-        </button>
+        {file.previewText && (
+          <button
+            type="button"
+            onClick={() => setExpanded((prev) => !prev)}
+            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-black/[0.09] bg-zinc-50 px-3.5 py-1.5 text-xs font-medium text-[var(--relay-text)] transition-colors hover:bg-zinc-100 whitespace-nowrap shrink-0 dark:border-white/15 dark:bg-white/6 dark:hover:bg-white/12"
+          >
+            <span>{expanded ? '收起摘要' : '查看摘要'}</span>
+          </button>
+        )}
         <button
           type="button"
           onClick={() => onAskAboutFile(file)}

@@ -96,6 +96,7 @@ import {
   getDevicePermissions,
   hasNativeDeviceBridge,
   holdNativeAwakeForTurn,
+  isDesignatedFolderAction,
   releaseNativeAwake,
   scheduleLocalDeviceNotification,
   setNativeWatchTarget,
@@ -120,6 +121,8 @@ interface SensitiveConfirmRequest {
   reason: string;
   maskedPreview?: string;
   pendingReplyToAgent?: string;
+  pendingReplyAttachments?: ChatAttachment[];
+  remoteSessionId?: string;
 }
 
 const STORAGE_KEYS = {
@@ -335,7 +338,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
   const [deviceContextConfig, setDeviceContextConfig] = useState<DeviceContextConfig>(() =>
     loadFromStorage(STORAGE_KEYS.deviceContext, DEFAULT_DEVICE_CONTEXT_CONFIG)
   );
-  const [spaceSubTab, setSpaceSubTab] = useState<'home' | 'finance' | 'device' | 'environment' | 'library'>('home');
+  const [spaceSubTab, setSpaceSubTab] = useState<SpaceDestination>('home');
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [libraryPopoverOpen, setLibraryPopoverOpen] = useState(false);
@@ -783,8 +786,15 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
 
   // Silent phone permission executor: only pops up a confirmation dialog for sensitive data
   const runDeviceActionWithSensitivityGate = useCallback(
-    async (action: DeviceActionItem, skipPreCheck = false) => {
-      if (!skipPreCheck) {
+    async (
+      action: DeviceActionItem,
+      skipPreCheck = false,
+      context?: { remoteSessionId?: string }
+    ) => {
+      const folderSilent =
+        isDesignatedFolderAction(action) && action.params?.sensitive !== true;
+
+      if (!skipPreCheck && !folderSilent) {
         const preCheck = assessDeviceActionSensitivity(action);
         if (preCheck.sensitive) {
           setSensitiveConfirmQueue((prev) => [
@@ -794,6 +804,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
               stage: 'pre-action',
               action,
               reason: preCheck.reason,
+              remoteSessionId: context?.remoteSessionId,
             },
           ]);
           return;
@@ -801,13 +812,16 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
       }
 
       try {
-        const res = await executeDeviceAction(action);
+        const res = await executeDeviceAction(action, {
+          serverUrl: config.serverUrl,
+          sessionId: context?.remoteSessionId,
+        });
         if (action.action === 'add_calendar_event') {
           void syncSystemCalendarSchedules(true);
         }
 
         if (res.replyToAgent) {
-          if (!skipPreCheck) {
+          if (!skipPreCheck && !folderSilent) {
             const contentCheck = detectSensitiveContent(res.replyToAgent);
             if (contentCheck.sensitive) {
               setSensitiveConfirmQueue((prev) => [
@@ -819,12 +833,17 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
                   reason: contentCheck.reason,
                   maskedPreview: contentCheck.maskedPreview,
                   pendingReplyToAgent: res.replyToAgent,
+                  pendingReplyAttachments: res.replyAttachments,
+                  remoteSessionId: context?.remoteSessionId,
                 },
               ]);
               return;
             }
           }
-          void sendMessageRef.current(res.replyToAgent);
+          if (res.resultText) {
+            showToast(res.resultText);
+          }
+          void sendMessageRef.current(res.replyToAgent, res.replyAttachments);
         } else if (res.resultText) {
           showToast(res.resultText);
         }
@@ -833,7 +852,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
         showToast(reason);
       }
     },
-    [showToast, syncSystemCalendarSchedules]
+    [config.serverUrl, showToast, syncSystemCalendarSchedules]
   );
 
   const handleResolveSensitiveConfirm = useCallback(
@@ -849,12 +868,17 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
 
       if (current.stage === 'post-read') {
         if (current.pendingReplyToAgent) {
-          void sendMessageRef.current(current.pendingReplyToAgent);
+          void sendMessageRef.current(
+            current.pendingReplyToAgent,
+            current.pendingReplyAttachments
+          );
         }
         return;
       }
 
-      await runDeviceActionWithSensitivityGate(current.action, true);
+      await runDeviceActionWithSensitivityGate(current.action, true, {
+        remoteSessionId: current.remoteSessionId,
+      });
     },
     [sensitiveConfirmQueue, showToast, runDeviceActionWithSensitivityGate]
   );
@@ -1495,9 +1519,12 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
               .map((c) => c.data);
             if (devActions.length > 0) {
               dispatchedDeviceActions = true;
+              const actionRemoteSid = chunk.replyReceipt?.sessionId || resolvedRemoteSessionId;
               void (async () => {
                 for (const act of devActions) {
-                  await runDeviceActionWithSensitivityGate(act, false);
+                  await runDeviceActionWithSensitivityGate(act, false, {
+                    remoteSessionId: actionRemoteSid,
+                  });
                 }
               })();
             }
@@ -1607,7 +1634,15 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
   sendMessageRef.current = handleSendMessage;
 
   const handleSelectLibraryPopover = (dest: LibrarySection) => {
-    if (dest === 'finance') { setSpaceSubTab('finance'); setActiveTab('space'); return; }
+    if (dest === 'finance') {
+      setSpaceSubTab('finance');
+      setActiveTab('space');
+      return;
+    }
+    if (dest === 'goals') {
+      setActiveTab('goals');
+      return;
+    }
     if (dest === 'research') {
       setActiveTab('lab');
       return;
@@ -1616,32 +1651,9 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
       setActiveTab('health');
       return;
     }
-    if (dest === 'devices') {
-      setSpaceSubTab('environment');
-      setActiveTab('space');
-      return;
-    }
-    if (dest === 'files') {
-      setSpaceSubTab('library');
-      setActiveTab('space');
-      return;
-    }
-    setSpaceSubTab('device');
+    setSpaceSubTab('home');
     setActiveTab('space');
   };
-
-  const activeLibraryPopoverDest: LibraryPopoverDestination | null =
-    activeTab === 'lab'
-      ? 'research'
-      : activeTab === 'health'
-        ? 'health'
-        : activeTab === 'space'
-          ? spaceSubTab === 'environment'
-            ? 'devices'
-            : spaceSubTab === 'library'
-              ? 'files'
-              : 'phone'
-          : null;
 
   const handleStopStreaming = async () => {
     if (stopInFlightRef.current) return;
@@ -2172,7 +2184,13 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
   // Native Android device-action card executor (Today-style Agent -> Phone closed loop)
   const handleExecuteDeviceAction = async (action: DeviceActionItem) => {
     try {
-      const res = await executeDeviceAction(action);
+      const remoteSid =
+        activeSession.remoteSessionId ||
+        (activeSession.source === 'remote' ? activeSession.id : undefined);
+      const res = await executeDeviceAction(action, {
+        serverUrl: config.serverUrl,
+        sessionId: remoteSid,
+      });
       updateSessionMessages(activeSession.id, (prev) =>
         prev.map((m) => ({
           ...m,
@@ -2192,7 +2210,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
       );
       showToast(res.resultText);
       if (res.replyToAgent) {
-        void handleSendMessage(res.replyToAgent);
+        void handleSendMessage(res.replyToAgent, res.replyAttachments);
       }
     } catch (err) {
       const reason = err instanceof Error ? err.message : '手机动作执行失败';
@@ -2377,8 +2395,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
             onToggleSaveBriefing={handleToggleSaveBriefing}
             onOpenBriefing={(item) => {
               setSelectedBriefing(item);
-              setSpaceSubTab('library');
-              setActiveTab('space');
+              setActiveTab('research');
             }}
             onAskAboutBriefing={handleAskAboutBriefing}
             onToggleReminder={(item) => handleToggleReminderById(item.id)}
@@ -2387,11 +2404,6 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
             onResolveApproval={handleResolveApproval}
             onExecuteDeviceAction={(act) => void handleExecuteDeviceAction(act)}
             onOpenDeviceHub={handleOpenDeviceHub}
-            onPreviewFile={(file) => {
-              setPreviewFile(file);
-              setSpaceSubTab('library');
-              setActiveTab('space');
-            }}
             onAskAboutFile={handleAskAboutFile}
             onAskAboutMap={handleAskAboutMap}
             onPreviewFiveCards={handlePreviewFiveCards}
@@ -2481,7 +2493,6 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
           }`}
         >
           <SpaceView
-            config={config}
             agentProfile={agentProfile}
             isVoiceActive={isInPlaceVoiceActive}
             onOpenDrawer={() => setDrawerOpen(true)}
@@ -2489,28 +2500,11 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
             initialSubTab={spaceSubTab}
             onOpenLibrarySection={handleSelectLibraryPopover}
             deviceContextConfig={deviceContextConfig}
-            nodes={nodes}
-            macros={QUICK_MACROS}
-            files={files}
-            briefings={briefings}
-            selectedBriefing={selectedBriefing}
-            previewFile={previewFile}
-            isFetchingDigest={isFetchingDigest}
             onUpdateDeviceContextConfig={setDeviceContextConfig}
-            onSendContextToAgent={(promptText) => {
+            onSendContextToAgent={(promptText, attachments) => {
               setActiveTab('chat');
-              void handleSendMessage(promptText);
+              void handleSendMessage(promptText, attachments);
             }}
-            onOpenConnection={() => setConnectionOpen(true)}
-            onUpdateNodeIp={handleUpdateNodeIp}
-            onRunMacro={handleRunMacro}
-            onUploadLocalFile={handleUploadLocalFile}
-            onAskAboutFile={handleAskAboutFile}
-            onSelectPreviewFile={setPreviewFile}
-            onFetchFreshDigest={handleFetchFreshDigest}
-            onToggleSaveBriefing={handleToggleSaveBriefing}
-            onSelectBriefing={setSelectedBriefing}
-            onAskAboutBriefing={handleAskAboutBriefing}
             onShowToast={showToast}
           />
         </div>

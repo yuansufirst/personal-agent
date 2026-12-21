@@ -414,7 +414,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       手机系统能力接入
                     </div>
                     <div className="mt-0.5 truncate text-[11px] text-[var(--relay-text-muted)]">
-                      剪贴板 · 日历 · 闹钟 · 通知 · 定位 · 文件
+                      指定文件夹 · 剪贴板 · 日历 · 闹钟 · 通知 · 定位
                     </div>
                   </div>
                 </div>

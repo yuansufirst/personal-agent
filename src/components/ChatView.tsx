@@ -102,7 +102,7 @@ interface ChatViewProps {
   onResolveApproval: (actionId: string, decision: 'approved' | 'rejected') => void;
   onExecuteDeviceAction?: (action: DeviceActionItem) => void;
   onOpenDeviceHub?: () => void;
-  onPreviewFile: (file: MeshFileItem) => void;
+  onPreviewFile?: (file: MeshFileItem) => void;
   onAskAboutFile: (file: MeshFileItem) => void;
   onAskAboutMap?: (item: MapCardItem) => void;
   onPreviewFiveCards?: () => void;
@@ -772,13 +772,37 @@ export const ChatView: React.FC<ChatViewProps> = ({
               const assistantFlow = !isUser
                 ? splitAssistantMessageSegments(displayedContent, msg.cards)
                 : null;
+              const activeRemoteSessionId =
+                safeSession.remoteSessionId || (safeSession.source === 'remote' ? safeSession.id : undefined);
               const renderInteractiveCard = (card: NonNullable<ChatMessage['cards']>[number], key: string) =>
                 card.type === 'a2ui' ? (
                   <A2UIReadingCard
                     key={key}
                     surface={card.data}
                     serverUrl={config.serverUrl}
+                    sessionId={activeRemoteSessionId}
                     onOpenLightbox={setLightboxImage}
+                    onShowToast={onShowToast}
+                  />
+                ) : card.type === 'file' ? (
+                  <InteractiveCardRenderer
+                    key={key}
+                    card={card}
+                    onToggleSaveBriefing={onToggleSaveBriefing}
+                    onOpenBriefing={onOpenBriefing}
+                    onAskAboutBriefing={onAskAboutBriefing}
+                    onToggleReminder={onToggleReminder}
+                    onSnoozeReminder={onSnoozeReminder}
+                    onSyncReminder={onSyncReminder}
+                    onResolveApproval={onResolveApproval}
+                    onExecuteDeviceAction={onExecuteDeviceAction}
+                    onPreviewFile={onPreviewFile}
+                    onAskAboutFile={onAskAboutFile}
+                    onAskAboutMap={onAskAboutMap}
+                    serverUrl={config.serverUrl}
+                    sessionId={activeRemoteSessionId}
+                    onOpenLightbox={setLightboxImage}
+                    onShowToast={onShowToast}
                   />
                 ) : (
                   <ChatCardPreview
@@ -796,6 +820,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     onAskAboutFile={onAskAboutFile}
                     onAskAboutMap={onAskAboutMap}
                     serverUrl={config.serverUrl}
+                    sessionId={activeRemoteSessionId}
                     onOpenLightbox={setLightboxImage}
                     onShowToast={onShowToast}
                   />
@@ -813,7 +838,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 >
                   {isUser ? (
                     <div className="relay-user-message">
-                      {msg.attachments?.length ? <div className="flex flex-wrap justify-end gap-2">{msg.attachments.map((att,idx)=><FileAttachmentCard key={idx} att={att} serverUrl={config.serverUrl} compact onOpenLightbox={setLightboxImage} onShowToast={onShowToast}/>)}</div> : null}
+                      {msg.attachments?.length ? <div className="flex flex-wrap justify-end gap-2">{msg.attachments.map((att,idx)=><FileAttachmentCard key={idx} att={att} serverUrl={config.serverUrl} sessionId={activeRemoteSessionId} compact onOpenLightbox={setLightboxImage} onShowToast={onShowToast}/>)}</div> : null}
                       {(msg.content || msg.quote) && <div className="chat-bubble-user px-4 py-3 whitespace-pre-wrap break-words">
                         {msg.quote && <button type="button" className="relay-sent-quote" onClick={()=>{const element=[...document.querySelectorAll<HTMLElement>('[data-message-id]')].find(el=>el.dataset.messageId===msg.quote!.messageId);element?.scrollIntoView({block:'center',behavior:'smooth'});}}><strong>{msg.quote.author}</strong><span>{msg.quote.content}</span></button>}
                         {msg.content}
@@ -828,6 +853,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                               <MarkdownMessage
                                 content={seg.text}
                                 serverUrl={config.serverUrl}
+                                sessionId={activeRemoteSessionId}
                                 onOpenLightbox={setLightboxImage}
                                 onShowToast={onShowToast}
                               />
@@ -846,6 +872,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                                 key={`${msg.id}-aatt-${idx}`}
                                 att={att}
                                 serverUrl={config.serverUrl}
+                                sessionId={activeRemoteSessionId}
                                 onOpenLightbox={setLightboxImage}
                                 onShowToast={onShowToast}
                               />
@@ -1168,9 +1195,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         </button>
                       </div>
                     )}
-                    <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-6">
+                    <div className="grid grid-cols-4 gap-1.5 sm:grid-cols-7">
                       {(
                         [
+                          ['files', '文件夹', <FolderOpen weight="regular" className="h-4 w-4 text-zinc-800 dark:text-zinc-100" />],
                           ['clipboard', '剪贴板', <ClipboardText weight="regular" className="h-4 w-4 text-zinc-800 dark:text-zinc-100" />],
                           ['calendar', '日程', <CalendarBlank weight="regular" className="h-4 w-4 text-zinc-800 dark:text-zinc-100" />],
                           ['notifications', '通知', <FeedReminderIcon className="h-4 w-4" />],

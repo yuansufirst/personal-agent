@@ -56,6 +56,7 @@ export interface DeviceContextConfig {
   autoAttachClipboard: boolean;
   autoAttachLocation: boolean;
   autoAttachNotifications: boolean;
+  autoAttachFolder?: boolean;
   autoSyncAppState?: boolean;
 }
 
@@ -71,7 +72,8 @@ export type DeviceActionKind =
   | 'read_notifications'
   | 'read_sms'
   | 'get_location'
-  | 'list_files';
+  | 'list_files'
+  | 'read_file';
 
 export interface DeviceActionItem {
   id: string;

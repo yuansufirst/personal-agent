@@ -474,8 +474,9 @@ test('a group request can be vetoed even when the screener tried to assign it to
   });
   try {
     engine.enqueueEvent(event);
-    const [result] = await engine.flushPendingBatches();
+    const [result] = (await engine.flushPendingBatches()) as Array<{ decision?: string } | null>;
     await engine.tick();
+    assert.ok(result);
     assert.equal(result.decision, 'ignore');
     assert.equal(calls.length, 1);
     assert.equal(calls[0].phase, 'review');

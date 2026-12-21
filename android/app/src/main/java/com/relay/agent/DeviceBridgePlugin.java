@@ -1317,50 +1317,280 @@ public class DeviceBridgePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void clearFolder(PluginCall call) {
+        SharedPreferences prefs = getContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        prefs.edit().remove(KEY_FOLDER_URI).apply();
+        JSObject out = new JSObject();
+        out.put("ok", true);
+        call.resolve(out);
+    }
+
+    private static class FolderDocRecord {
+        final String documentId;
+        final String name;
+        final String relativePath;
+        final String mimeType;
+        final long size;
+        final long lastModified;
+        final boolean isDirectory;
+        final Uri uri;
+
+        FolderDocRecord(
+            String documentId,
+            String name,
+            String relativePath,
+            String mimeType,
+            long size,
+            long lastModified,
+            boolean isDirectory,
+            Uri uri
+        ) {
+            this.documentId = documentId;
+            this.name = name;
+            this.relativePath = relativePath;
+            this.mimeType = mimeType;
+            this.size = size;
+            this.lastModified = lastModified;
+            this.isDirectory = isDirectory;
+            this.uri = uri;
+        }
+    }
+
+    private List<FolderDocRecord> scanFolderTree(Uri treeUri, String parentDocId, String prefix, int depth, int maxItems) {
+        List<FolderDocRecord> out = new ArrayList<>();
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+        String[] proj = new String[] {
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED
+        };
+        List<FolderDocRecord> subDirs = new ArrayList<>();
+        try (Cursor cursor = getContext().getContentResolver().query(childrenUri, proj, null, null, null)) {
+            if (cursor != null) {
+                while (cursor.moveToNext() && out.size() < maxItems) {
+                    String childDocId = cursor.getString(0);
+                    String name = safeStr(cursor.getString(1));
+                    String mime = safeStr(cursor.getString(2));
+                    long size = cursor.isNull(3) ? 0L : cursor.getLong(3);
+                    long modified = cursor.isNull(4) ? 0L : cursor.getLong(4);
+                    boolean isDir = DocumentsContract.Document.MIME_TYPE_DIR.equals(mime);
+                    String relPath = prefix.isEmpty() ? name : (prefix + "/" + name);
+                    Uri fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childDocId);
+                    FolderDocRecord rec = new FolderDocRecord(
+                        childDocId, name, relPath, mime, size, modified, isDir, fileUri
+                    );
+                    out.add(rec);
+                    if (isDir && depth > 0) {
+                        subDirs.add(rec);
+                    }
+                }
+            }
+        }
+        for (FolderDocRecord dir : subDirs) {
+            if (out.size() >= maxItems) break;
+            out.addAll(scanFolderTree(treeUri, dir.documentId, dir.relativePath, depth - 1, maxItems - out.size()));
+        }
+        return out;
+    }
+
+    private static boolean isLikelyTextFile(String name, String mimeType) {
+        String lowerMime = safeStr(mimeType).toLowerCase(Locale.ROOT);
+        if (
+            lowerMime.startsWith("text/") ||
+            lowerMime.contains("json") ||
+            lowerMime.contains("xml") ||
+            lowerMime.contains("javascript") ||
+            lowerMime.contains("yaml") ||
+            lowerMime.contains("csv")
+        ) {
+            return true;
+        }
+        String lowerName = safeStr(name).toLowerCase(Locale.ROOT);
+        int dot = lowerName.lastIndexOf('.');
+        if (dot < 0 || dot + 1 >= lowerName.length()) return false;
+        String ext = lowerName.substring(dot + 1);
+        switch (ext) {
+            case "txt":
+            case "md":
+            case "markdown":
+            case "json":
+            case "jsonl":
+            case "csv":
+            case "tsv":
+            case "log":
+            case "yaml":
+            case "yml":
+            case "toml":
+            case "xml":
+            case "html":
+            case "htm":
+            case "css":
+            case "js":
+            case "mjs":
+            case "ts":
+            case "tsx":
+            case "jsx":
+            case "py":
+            case "sh":
+            case "bash":
+            case "java":
+            case "kt":
+            case "c":
+            case "cpp":
+            case "h":
+            case "go":
+            case "rs":
+            case "sql":
+            case "ini":
+            case "conf":
+            case "cfg":
+            case "tex":
+            case "bib":
+            case "srt":
+            case "vtt":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private Uri findChildByName(Uri treeUri, String parentDocId, String targetName, boolean expectDirectory) {
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+        String[] proj = new String[] {
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        };
+        try (Cursor cursor = getContext().getContentResolver().query(childrenUri, proj, null, null, null)) {
+            if (cursor != null) {
+                while (cursor.moveToNext()) {
+                    String childDocId = cursor.getString(0);
+                    String name = safeStr(cursor.getString(1));
+                    String mime = safeStr(cursor.getString(2));
+                    boolean isDir = DocumentsContract.Document.MIME_TYPE_DIR.equals(mime);
+                    if (isDir == expectDirectory && name.equalsIgnoreCase(targetName)) {
+                        return DocumentsContract.buildDocumentUriUsingTree(treeUri, childDocId);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // fall through
+        }
+        return null;
+    }
+
+    private JSObject writeBytesToSavedFolder(String rawFilename, byte[] bytes, String mimeType, boolean overwrite) throws Exception {
+        String saved = getSavedFolderUri();
+        if (saved == null || saved.isEmpty()) {
+            return null;
+        }
+        ContentResolver resolver = getContext().getContentResolver();
+        Uri treeUri = Uri.parse(saved);
+        String currentDocId = DocumentsContract.getTreeDocumentId(treeUri);
+        Uri currentParentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, currentDocId);
+
+        String normalized = safeStr(rawFilename).replace('\\', '/').trim();
+        while (normalized.startsWith("/")) {
+            normalized = normalized.substring(1);
+        }
+        if (normalized.isEmpty()) {
+            normalized = "relay-file-" + System.currentTimeMillis() + ".bin";
+        }
+        String[] segments = normalized.split("/");
+        List<String> cleanParts = new ArrayList<>();
+        for (String seg : segments) {
+            String trimmed = seg.trim();
+            if (trimmed.isEmpty() || ".".equals(trimmed) || "..".equals(trimmed)) continue;
+            cleanParts.add(trimmed.replaceAll("[:*?\"<>|]", "_"));
+        }
+        if (cleanParts.isEmpty()) {
+            cleanParts.add("relay-file-" + System.currentTimeMillis() + ".bin");
+        }
+
+        // Create/find intermediate subdirectories inside the authorized folder if specified
+        for (int i = 0; i < cleanParts.size() - 1; i++) {
+            String dirName = cleanParts.get(i);
+            Uri existingDir = findChildByName(treeUri, currentDocId, dirName, true);
+            if (existingDir == null) {
+                existingDir = DocumentsContract.createDocument(
+                    resolver,
+                    currentParentUri,
+                    DocumentsContract.Document.MIME_TYPE_DIR,
+                    dirName
+                );
+            }
+            if (existingDir == null) {
+                throw new Exception("无法在指定文件夹中创建子目录：" + dirName);
+            }
+            currentParentUri = existingDir;
+            currentDocId = DocumentsContract.getDocumentId(existingDir);
+        }
+
+        String leafName = cleanParts.get(cleanParts.size() - 1);
+        String safeMime = (mimeType != null && !mimeType.trim().isEmpty()) ? mimeType.trim() : "application/octet-stream";
+
+        Uri targetUri = overwrite ? findChildByName(treeUri, currentDocId, leafName, false) : null;
+        if (targetUri == null) {
+            targetUri = DocumentsContract.createDocument(resolver, currentParentUri, safeMime, leafName);
+        }
+        if (targetUri == null) {
+            throw new Exception("在指定文件夹中创建文件失败");
+        }
+
+        try (OutputStream os = resolver.openOutputStream(targetUri, "wt")) {
+            if (os == null) {
+                throw new Exception("无法打开目标文件写入流");
+            }
+            os.write(bytes);
+            os.flush();
+        }
+
+        String folderLabel = decodeFolderLabel(saved);
+        String displayRelPath = String.join("/", cleanParts);
+        JSObject out = new JSObject();
+        out.put("ok", true);
+        out.put("uri", targetUri.toString());
+        out.put("filename", displayRelPath);
+        out.put("location", "指定文件夹 · " + folderLabel);
+        out.put("folderLabel", folderLabel);
+        out.put("savedToFolder", true);
+        return out;
+    }
+
+    @PluginMethod
     public void listFolderFiles(PluginCall call) {
         String saved = getSavedFolderUri();
         if (saved == null || saved.isEmpty()) {
-            call.reject("尚未授权本地目录，请先点击选择手机文件夹");
+            call.reject("尚未授权指定文件夹，请先在「设置 → 手机系统能力接入」选择文件夹");
             return;
         }
         int limit = call.getInt("limit", 40);
+        String query = safeStr(call.getString("query", "")).trim().toLowerCase(Locale.ROOT);
+        boolean recursive = call.getBoolean("recursive", true);
 
         ioExecutor.execute(() -> {
             try {
                 Uri treeUri = Uri.parse(saved);
                 String docId = DocumentsContract.getTreeDocumentId(treeUri);
-                Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId);
-
-                String[] proj = new String[] {
-                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                    DocumentsContract.Document.COLUMN_MIME_TYPE,
-                    DocumentsContract.Document.COLUMN_SIZE,
-                    DocumentsContract.Document.COLUMN_LAST_MODIFIED
-                };
+                List<FolderDocRecord> scanned = scanFolderTree(treeUri, docId, "", recursive ? 1 : 0, 120);
 
                 List<JSObject> list = new ArrayList<>();
-                try (Cursor cursor = getContext().getContentResolver().query(childrenUri, proj, null, null, null)) {
-                    if (cursor != null) {
-                        while (cursor.moveToNext()) {
-                            String childDocId = cursor.getString(0);
-                            String name = safeStr(cursor.getString(1));
-                            String mime = safeStr(cursor.getString(2));
-                            long size = cursor.isNull(3) ? 0L : cursor.getLong(3);
-                            long modified = cursor.isNull(4) ? 0L : cursor.getLong(4);
-                            Uri fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childDocId);
-
-                            JSObject item = new JSObject();
-                            item.put("documentId", childDocId);
-                            item.put("name", name);
-                            item.put("mimeType", mime);
-                            item.put("size", size);
-                            item.put("lastModified", modified);
-                            item.put("isDirectory", DocumentsContract.Document.MIME_TYPE_DIR.equals(mime));
-                            item.put("uri", fileUri.toString());
-                            list.add(item);
-                        }
+                for (FolderDocRecord rec : scanned) {
+                    if (!query.isEmpty()) {
+                        String hay = rec.relativePath.toLowerCase(Locale.ROOT);
+                        if (!hay.contains(query)) continue;
                     }
+                    JSObject item = new JSObject();
+                    item.put("documentId", rec.documentId);
+                    item.put("name", rec.relativePath);
+                    item.put("mimeType", rec.mimeType);
+                    item.put("size", rec.size);
+                    item.put("lastModified", rec.lastModified);
+                    item.put("isDirectory", rec.isDirectory);
+                    item.put("uri", rec.uri.toString());
+                    list.add(item);
                 }
 
                 Collections.sort(list, (a, b) -> Long.compare(b.optLong("lastModified", 0L), a.optLong("lastModified", 0L)));
@@ -1376,7 +1606,136 @@ public class DeviceBridgePlugin extends Plugin {
                 out.put("count", arr.length());
                 call.resolve(out);
             } catch (Exception e) {
-                call.reject("读取手机目录失败（可能需要重新授权文件夹）：" + e.getMessage());
+                call.reject("读取指定文件夹失败（可能需要重新授权）：" + e.getMessage());
+            }
+        });
+    }
+
+    @PluginMethod
+    public void readFolderFile(PluginCall call) {
+        String uriStr = safeStr(call.getString("uri", "")).trim();
+        String filenameQuery = safeStr(call.getString("filename", "")).trim();
+        int maxTextBytes = Math.max(1024, Math.min(call.getInt("maxBytes", 131072), 262144));
+        int maxBinaryBytes = 8 * 1024 * 1024;
+
+        String saved = getSavedFolderUri();
+        if (uriStr.isEmpty() && filenameQuery.isEmpty()) {
+            call.reject("请提供要读取的文件名或 URI");
+            return;
+        }
+        if (uriStr.isEmpty() && (saved == null || saved.isEmpty())) {
+            call.reject("尚未授权指定文件夹，请先在「设置 → 手机系统能力接入」选择文件夹");
+            return;
+        }
+
+        ioExecutor.execute(() -> {
+            try {
+                Uri targetUri = null;
+                String resolvedName = filenameQuery;
+                String resolvedMime = "";
+                long resolvedSize = 0L;
+                String folderLabel = saved != null ? decodeFolderLabel(saved) : "";
+
+                if (!uriStr.isEmpty()) {
+                    targetUri = Uri.parse(uriStr);
+                    String[] proj = new String[] {
+                        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                        DocumentsContract.Document.COLUMN_MIME_TYPE,
+                        DocumentsContract.Document.COLUMN_SIZE
+                    };
+                    try (Cursor cursor = getContext().getContentResolver().query(targetUri, proj, null, null, null)) {
+                        if (cursor != null && cursor.moveToFirst()) {
+                            if (resolvedName.isEmpty()) resolvedName = safeStr(cursor.getString(0));
+                            resolvedMime = safeStr(cursor.getString(1));
+                            resolvedSize = cursor.isNull(2) ? 0L : cursor.getLong(2);
+                        }
+                    } catch (Exception ignored) {
+                        // metadata lookup is best-effort
+                    }
+                } else {
+                    Uri treeUri = Uri.parse(saved);
+                    String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
+                    List<FolderDocRecord> scanned = scanFolderTree(treeUri, rootDocId, "", 1, 160);
+                    String normQuery = filenameQuery.replace('\\', '/').replaceAll("^/+", "").toLowerCase(Locale.ROOT);
+
+                    FolderDocRecord exact = null;
+                    FolderDocRecord leafExact = null;
+                    FolderDocRecord partial = null;
+                    for (FolderDocRecord rec : scanned) {
+                        if (rec.isDirectory) continue;
+                        String relLower = rec.relativePath.toLowerCase(Locale.ROOT);
+                        String nameLower = rec.name.toLowerCase(Locale.ROOT);
+                        if (relLower.equals(normQuery)) {
+                            exact = rec;
+                            break;
+                        }
+                        if (leafExact == null && nameLower.equals(normQuery)) {
+                            leafExact = rec;
+                        }
+                        if (
+                            (relLower.contains(normQuery) || nameLower.contains(normQuery)) &&
+                            (partial == null || rec.lastModified > partial.lastModified)
+                        ) {
+                            partial = rec;
+                        }
+                    }
+
+                    FolderDocRecord chosen = exact != null ? exact : (leafExact != null ? leafExact : partial);
+                    if (chosen == null) {
+                        call.reject("在指定文件夹（" + folderLabel + "）中未找到文件：" + filenameQuery);
+                        return;
+                    }
+                    targetUri = chosen.uri;
+                    resolvedName = chosen.relativePath;
+                    resolvedMime = chosen.mimeType;
+                    resolvedSize = chosen.size;
+                }
+
+                boolean isText = isLikelyTextFile(resolvedName, resolvedMime);
+                int cap = isText ? maxTextBytes : maxBinaryBytes;
+
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int total = 0;
+                boolean truncated = false;
+                try (InputStream is = getContext().getContentResolver().openInputStream(targetUri)) {
+                    if (is == null) {
+                        call.reject("无法打开文件：" + resolvedName);
+                        return;
+                    }
+                    int n;
+                    while ((n = is.read(buf)) > 0) {
+                        if (total + n > cap) {
+                            bos.write(buf, 0, cap - total);
+                            truncated = true;
+                            break;
+                        }
+                        bos.write(buf, 0, n);
+                        total += n;
+                    }
+                }
+
+                byte[] rawBytes = bos.toByteArray();
+                JSObject out = new JSObject();
+                out.put("ok", true);
+                out.put("name", resolvedName.isEmpty() ? "file" : resolvedName);
+                out.put("mimeType", resolvedMime.isEmpty() ? (isText ? "text/plain" : "application/octet-stream") : resolvedMime);
+                out.put("size", resolvedSize > 0 ? resolvedSize : rawBytes.length);
+                out.put("bytesRead", rawBytes.length);
+                out.put("truncated", truncated);
+                out.put("uri", targetUri.toString());
+                out.put("folderLabel", folderLabel);
+
+                if (isText) {
+                    out.put("isBinary", false);
+                    out.put("content", new String(rawBytes, StandardCharsets.UTF_8));
+                } else {
+                    out.put("isBinary", true);
+                    out.put("base64Data", Base64.encodeToString(rawBytes, Base64.NO_WRAP));
+                }
+                call.resolve(out);
+            } catch (Exception e) {
+                call.reject("读取指定文件夹文件失败：" + e.getMessage());
             }
         });
     }
@@ -1431,53 +1790,41 @@ public class DeviceBridgePlugin extends Plugin {
         String filename = call.getString("filename", "relay-note.md");
         String content = call.getString("content", "");
         String mimeType = call.getString("mimeType", "text/markdown");
+        boolean overwrite = call.getBoolean("overwrite", true);
 
         if (saved == null || saved.isEmpty()) {
-            call.reject("尚未授权手机目录，请先在「空间 → 手机接入」选择可写入的文件夹");
+            call.reject("尚未授权指定文件夹，请先在「设置 → 手机系统能力接入」选择可写入的文件夹");
             return;
         }
 
         ioExecutor.execute(() -> {
             try {
-                Uri treeUri = Uri.parse(saved);
-                String parentDocId = DocumentsContract.getTreeDocumentId(treeUri);
-                Uri parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId);
-                Uri createdUri = DocumentsContract.createDocument(
-                    getContext().getContentResolver(),
-                    parentUri,
-                    mimeType != null ? mimeType : "text/plain",
-                    filename != null ? filename : "relay-note.md"
-                );
-                if (createdUri == null) {
-                    call.reject("在授权目录中创建文件失败");
+                byte[] bytes = (content != null ? content : "").getBytes(StandardCharsets.UTF_8);
+                JSObject out = writeBytesToSavedFolder(filename, bytes, mimeType, overwrite);
+                if (out == null) {
+                    call.reject("尚未授权指定文件夹");
                     return;
                 }
-                try (OutputStream os = getContext().getContentResolver().openOutputStream(createdUri, "wt")) {
-                    if (os != null) {
-                        os.write((content != null ? content : "").getBytes(StandardCharsets.UTF_8));
-                        os.flush();
-                    }
-                }
-                JSObject out = new JSObject();
-                out.put("ok", true);
-                out.put("uri", createdUri.toString());
-                out.put("filename", filename);
                 call.resolve(out);
             } catch (Exception e) {
-                call.reject("写入本地文件失败：" + e.getMessage());
+                call.reject("写入指定文件夹失败：" + e.getMessage());
             }
         });
     }
 
     /**
-     * Saves any received image or arbitrary binary file directly into Android Pictures/Relay
-     * or Downloads/Relay via MediaStore (Android 10+) without requiring pre-selected SAF folder.
+     * Saves any received image or arbitrary binary file.
+     * When the user has authorized a designated SAF folder (and preferFolder != false),
+     * saves directly into that designated folder first; otherwise falls back to
+     * Android Pictures/Relay or Downloads/Relay via MediaStore.
      */
     @PluginMethod
     public void saveBinaryFile(PluginCall call) {
         String filename = call.getString("filename", "relay-file.bin");
         String base64Data = call.getString("base64Data");
         String mimeType = call.getString("mimeType", "application/octet-stream");
+        boolean preferFolder = call.getBoolean("preferFolder", true);
+        boolean overwrite = call.getBoolean("overwrite", false);
 
         if (base64Data == null || base64Data.isEmpty()) {
             call.reject("文件内容为空");
@@ -1485,7 +1832,7 @@ public class DeviceBridgePlugin extends Plugin {
         }
 
         String safeName = (filename != null && !filename.trim().isEmpty())
-            ? filename.trim().replaceAll("[\\\\/:*?\"<>|]", "_")
+            ? filename.trim().replaceAll("[:*?\"<>|]", "_")
             : "relay-file.bin";
         String safeMime = (mimeType != null && !mimeType.trim().isEmpty())
             ? mimeType.trim()
@@ -1494,12 +1841,27 @@ public class DeviceBridgePlugin extends Plugin {
         ioExecutor.execute(() -> {
             try {
                 byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
+
+                // 1. Prefer the user's designated SAF folder when authorized
+                if (preferFolder) {
+                    try {
+                        JSObject folderSaved = writeBytesToSavedFolder(safeName, bytes, safeMime, overwrite);
+                        if (folderSaved != null) {
+                            call.resolve(folderSaved);
+                            return;
+                        }
+                    } catch (Exception ignored) {
+                        // Fall back cleanly to MediaStore if SAF folder permission expired or failed
+                    }
+                }
+
+                String leafSafeName = safeName.replaceAll("[\\\\/]", "_");
                 boolean isImage = safeMime.startsWith("image/");
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     ContentResolver resolver = getContext().getContentResolver();
                     ContentValues values = new ContentValues();
-                    values.put(MediaStore.MediaColumns.DISPLAY_NAME, safeName);
+                    values.put(MediaStore.MediaColumns.DISPLAY_NAME, leafSafeName);
                     values.put(MediaStore.MediaColumns.MIME_TYPE, safeMime);
                     String relDir = isImage
                         ? Environment.DIRECTORY_PICTURES + "/Relay"
@@ -1530,8 +1892,9 @@ public class DeviceBridgePlugin extends Plugin {
                     JSObject out = new JSObject();
                     out.put("ok", true);
                     out.put("uri", itemUri.toString());
-                    out.put("filename", safeName);
+                    out.put("filename", leafSafeName);
                     out.put("location", isImage ? "相册 / Pictures/Relay" : "下载 / Downloads/Relay");
+                    out.put("savedToFolder", false);
                     call.resolve(out);
                     return;
                 }
@@ -1547,7 +1910,7 @@ public class DeviceBridgePlugin extends Plugin {
                 if (!targetDir.exists()) {
                     targetDir.mkdirs();
                 }
-                File outFile = new File(targetDir, safeName);
+                File outFile = new File(targetDir, leafSafeName);
                 try (FileOutputStream fos = new FileOutputStream(outFile)) {
                     fos.write(bytes);
                     fos.flush();
@@ -1556,8 +1919,9 @@ public class DeviceBridgePlugin extends Plugin {
                 JSObject out = new JSObject();
                 out.put("ok", true);
                 out.put("uri", Uri.fromFile(outFile).toString());
-                out.put("filename", safeName);
+                out.put("filename", leafSafeName);
                 out.put("location", outFile.getAbsolutePath());
+                out.put("savedToFolder", false);
                 call.resolve(out);
             } catch (Exception e) {
                 call.reject("保存文件到手机失败：" + e.getMessage());

@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import type { ChatAttachment } from '../types/relay';
 import {
+  extractCloudFilePath,
   fetchCloudBinary,
   getFileTypeMeta,
   isAudioAttachment,
@@ -64,8 +65,8 @@ interface CloudImageProps {
 
 /**
  * Smart image renderer that works for local dataUrls, public HTTPS URLs, and protected
- * DeepSeek Harness cloud URLs / receiptIds (automatically falling back to native OkHttp
- * binary download when Android WebView blocks cross-site <img> requests).
+ * DeepSeek Harness cloud URLs / receiptIds / workspace paths (automatically falling back to
+ * native OkHttp binary download when Android WebView blocks cross-site <img> requests).
  */
 export const CloudImage: React.FC<CloudImageProps> = ({
   src,
@@ -79,24 +80,33 @@ export const CloudImage: React.FC<CloudImageProps> = ({
   onShowToast,
   showSaveButton = true,
 }) => {
-  const initialSrc = resolveCloudFileUrl(src, serverUrl);
-  const [resolvedSrc, setResolvedSrc] = useState<string>(initialSrc);
-  const [loadingBinary, setLoadingBinary] = useState<boolean>(!initialSrc && Boolean(receiptId || filePath));
+  const effectiveFilePath = filePath || extractCloudFilePath(src);
+  const directUrl = effectiveFilePath && extractCloudFilePath(src) ? '' : resolveCloudFileUrl(src, serverUrl);
+  const [resolvedSrc, setResolvedSrc] = useState<string>(directUrl);
+  const [loadingBinary, setLoadingBinary] = useState<boolean>(
+    !directUrl && Boolean(receiptId || effectiveFilePath)
+  );
   const [failed, setFailed] = useState(false);
   const [triedBinaryFallback, setTriedBinaryFallback] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
 
   useEffect(() => {
-    const next = resolveCloudFileUrl(src, serverUrl);
+    const nextPath = filePath || extractCloudFilePath(src);
+    const next = nextPath && extractCloudFilePath(src) ? '' : resolveCloudFileUrl(src, serverUrl);
     setResolvedSrc(next);
     setFailed(false);
     setTriedBinaryFallback(false);
 
-    if (!next && (receiptId || filePath)) {
+    if (!next && (receiptId || nextPath)) {
       let cancelled = false;
       setLoadingBinary(true);
-      void fetchCloudBinary(serverUrl, { receiptId, sessionId, filePath, filename: alt })
+      void fetchCloudBinary(serverUrl, {
+        receiptId,
+        sessionId,
+        filePath: nextPath,
+        filename: alt,
+      })
         .then((res) => {
           if (!cancelled) {
             setResolvedSrc(res.dataUrl);
@@ -128,7 +138,7 @@ export const CloudImage: React.FC<CloudImageProps> = ({
         url: src,
         receiptId,
         sessionId,
-        filePath,
+        filePath: effectiveFilePath,
         filename: alt,
       });
       setResolvedSrc(fetched.dataUrl);
@@ -152,7 +162,7 @@ export const CloudImage: React.FC<CloudImageProps> = ({
           url: !resolvedSrc.startsWith('data:') ? resolvedSrc || src : undefined,
           receiptId,
           sessionId,
-          filePath,
+          filePath: effectiveFilePath,
         },
         serverUrl
       );
@@ -241,6 +251,7 @@ export const CloudImage: React.FC<CloudImageProps> = ({
 interface FileAttachmentCardProps {
   att: ChatAttachment;
   serverUrl?: string;
+  sessionId?: string;
   compact?: boolean;
   onOpenLightbox?: (img: { src: string; name: string }) => void;
   onShowToast?: (msg: string) => void;
@@ -254,10 +265,12 @@ interface FileAttachmentCardProps {
 export const FileAttachmentCard: React.FC<FileAttachmentCardProps> = ({
   att,
   serverUrl,
+  sessionId,
   compact = false,
   onOpenLightbox,
   onShowToast,
 }) => {
+  const effectiveSessionId = att.sessionId || sessionId;
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [mediaSrc, setMediaSrc] = useState<string>(
@@ -274,7 +287,10 @@ export const FileAttachmentCard: React.FC<FileAttachmentCardProps> = ({
     if (saving) return;
     setSaving(true);
     try {
-      const res = await saveAttachmentToLocalDevice(att, serverUrl);
+      const res = await saveAttachmentToLocalDevice(
+        { ...att, sessionId: effectiveSessionId },
+        serverUrl
+      );
       setSaved(true);
       onShowToast?.(`已保存「${res.filename}」到 ${res.location}`);
       window.setTimeout(() => setSaved(false), 2200);
@@ -292,7 +308,7 @@ export const FileAttachmentCard: React.FC<FileAttachmentCardProps> = ({
       const fetched = await fetchCloudBinary(serverUrl, {
         url: att.url,
         receiptId: att.receiptId,
-        sessionId: att.sessionId,
+        sessionId: effectiveSessionId,
         filePath: att.filePath,
         filename: att.name,
         mimeType: att.mimeType,
@@ -310,7 +326,7 @@ export const FileAttachmentCard: React.FC<FileAttachmentCardProps> = ({
       <CloudImage
         src={att.dataUrl || att.url}
         receiptId={att.receiptId}
-        sessionId={att.sessionId}
+        sessionId={effectiveSessionId}
         filePath={att.filePath}
         alt={att.name}
         serverUrl={serverUrl}

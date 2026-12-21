@@ -1,5 +1,8 @@
 import type { ChatAttachment } from '../types/relay';
-import { downloadBinaryNativeIfAvailable } from './nativeSocket';
+import {
+  downloadBinaryNativeIfAvailable,
+  httpRequestNativeIfAvailable,
+} from './nativeSocket';
 import { saveBinaryFileToDevice } from './deviceBridge';
 
 export type FileCategory =
@@ -73,6 +76,9 @@ const EXT_TO_MIME: Record<string, string> = {
 const DOWNLOADABLE_URL_EXT_REGEX =
   /\.(png|jpe?g|webp|gif|bmp|svg|pdf|docx?|xlsx?|pptx?|zip|rar|7z|tar|gz|tgz|mp3|wav|m4a|ogg|flac|mp4|webm|mov|csv|json|md|txt|epub|apk|ipynb|py|ts|js|tex|bib)(?:[?#].*)?$/i;
 
+const CLOUD_FS_ROOT_PREFIX_REGEX =
+  /^\/(?:root|home|tmp|var|opt|workspace|workspaces|data|srv|mnt|Users|etc|usr|app)\//;
+
 export function formatFileBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '未知大小';
   if (bytes < 1024) return `${bytes} B`;
@@ -110,8 +116,39 @@ export function isVideoAttachment(att: Pick<ChatAttachment, 'name' | 'mimeType'>
 export function isLikelyDownloadableLink(href: string): boolean {
   if (!href) return false;
   if (href.startsWith('data:')) return true;
+  if (extractCloudFilePath(href)) return true;
   if (DOWNLOADABLE_URL_EXT_REGEX.test(href)) return true;
   return /\/(?:download|downloadFile|files?|attachments?|media|assets)\b|receiptId=|fileId=/i.test(href);
+}
+
+/**
+ * Detects when the cloud Agent emitted a server-local filesystem path
+ * (e.g. `file:///root/out.png`, `/root/.dsh/out.pdf`, `/tmp/plot.png`, `outputs/chart.png`)
+ * rather than an HTTP/data URL or `/api/...` web route.
+ */
+export function extractCloudFilePath(rawUrl: string | undefined): string | undefined {
+  const clean = (rawUrl || '').trim();
+  if (!clean) return undefined;
+  if (/^(https?:|data:|blob:|mailto:|tel:|#)/i.test(clean)) return undefined;
+  if (/^file:\/\//i.test(clean)) {
+    const stripped = clean.replace(/^file:\/\//i, '');
+    try {
+      return decodeURIComponent(stripped);
+    } catch {
+      return stripped;
+    }
+  }
+  if (/^\/(?:api|assets|static|media|uploads|files|attachments)\//i.test(clean)) {
+    return undefined;
+  }
+  if (CLOUD_FS_ROOT_PREFIX_REGEX.test(clean)) {
+    return clean;
+  }
+  // Relative workspace file paths like `./outputs/chart.png` or `outputs/report.pdf`
+  if (!clean.startsWith('/') && !clean.startsWith('//') && DOWNLOADABLE_URL_EXT_REGEX.test(clean)) {
+    return clean.replace(/^\.\//, '');
+  }
+  return undefined;
 }
 
 export function getFileTypeMeta(filename: string, mimeType = ''): FileTypeMeta {
@@ -167,6 +204,7 @@ export function resolveCloudFileUrl(rawUrl: string | undefined, serverUrl?: stri
   const clean = (rawUrl || '').trim();
   if (!clean) return '';
   if (/^(https?:|data:|blob:)/i.test(clean)) return clean;
+  if (extractCloudFilePath(clean)) return '';
   const base = (serverUrl || '').trim().replace(/\/+$/, '');
   if (!base) return clean;
   if (clean.startsWith('//')) return `https:${clean}`;
@@ -175,7 +213,8 @@ export function resolveCloudFileUrl(rawUrl: string | undefined, serverUrl?: stri
 }
 
 /**
- * Builds candidate download URLs for cloud-hosted files (direct URL, DSH receiptId, or workspace path).
+ * Builds candidate download URLs for cloud-hosted files (direct URL, Relay files API,
+ * DSH receiptId, or workspace path).
  */
 export function buildCloudDownloadCandidates(
   serverUrl: string | undefined,
@@ -192,7 +231,10 @@ export function buildCloudDownloadCandidates(
     if (u && !out.includes(u)) out.push(u);
   };
 
-  if (opts.url) {
+  const detectedPathFromUrl = extractCloudFilePath(opts.url);
+  const effectivePath = opts.filePath || detectedPathFromUrl;
+
+  if (opts.url && !detectedPathFromUrl) {
     pushUnique(resolveCloudFileUrl(opts.url, serverUrl));
   }
 
@@ -202,6 +244,7 @@ export function buildCloudDownloadCandidates(
   if (opts.receiptId) {
     const rid = encodeURIComponent(opts.receiptId);
     const sid = opts.sessionId ? `&sessionId=${encodeURIComponent(opts.sessionId)}` : '';
+    pushUnique(`${base}/api/relay/files/${rid}`);
     pushUnique(`${base}/api/attachments/${rid}`);
     pushUnique(`${base}/api/attachment/${rid}`);
     pushUnique(`${base}/api/session/attachment?attachmentId=${rid}${sid}`);
@@ -212,10 +255,12 @@ export function buildCloudDownloadCandidates(
     pushUnique(`${base}/api/files/${rid}`);
   }
 
-  if (opts.filePath) {
-    const fp = encodeURIComponent(opts.filePath);
+  if (effectivePath) {
+    const fp = encodeURIComponent(effectivePath);
     const sid = opts.sessionId ? `&sessionId=${encodeURIComponent(opts.sessionId)}` : '';
+    pushUnique(`${base}/api/relay/files/by-path?path=${fp}`);
     pushUnique(`${base}/api/session/downloadFileBinary?path=${fp}${sid}`);
+    pushUnique(`${base}/api/remote/session/downloadFileBinary?path=${fp}${sid}`);
     pushUnique(`${base}/api/files/download?path=${fp}`);
   }
 
@@ -246,6 +291,32 @@ export function extractRawBase64(dataUrlOrB64?: string): string {
   return idx >= 0 ? dataUrlOrB64.slice(idx + 1) : dataUrlOrB64;
 }
 
+export function isUnexpectedHtmlResponse(
+  mimeType: string | undefined,
+  filenameOrUrl: string | undefined,
+  base64Prefix?: string
+): boolean {
+  const target = (filenameOrUrl || '').split('?')[0].split('#')[0];
+  if (/\.html?$/i.test(target)) return false;
+
+  const cleanMime = (mimeType || '').split(';')[0].trim().toLowerCase();
+  if (cleanMime === 'text/html' || cleanMime === 'application/xhtml+xml') {
+    return true;
+  }
+
+  if (base64Prefix) {
+    try {
+      const sample = atob(base64Prefix.slice(0, 128)).trimStart().toLowerCase();
+      if (sample.startsWith('<!doctype html') || sample.startsWith('<html')) {
+        return true;
+      }
+    } catch {
+      // ignore invalid base64 prefix
+    }
+  }
+  return false;
+}
+
 export interface FetchedCloudBinary {
   dataUrl: string;
   base64Data: string;
@@ -261,7 +332,7 @@ function extractBinaryFromRpcJson(
 ): FetchedCloudBinary | null {
   if (!parsed || typeof parsed !== 'object') return null;
   const unwrap = (node: unknown, depth = 0): Record<string, unknown> | null => {
-    if (!node || typeof node !== 'object' || depth > 4) return null;
+    if (!node || typeof node !== 'object' || depth > 5) return null;
     const obj = node as Record<string, unknown>;
     if (obj.ok === false || obj.error) return null;
     if (obj.payload && typeof obj.payload === 'object') return unwrap(obj.payload, depth + 1);
@@ -278,6 +349,8 @@ function extractBinaryFromRpcJson(
   const b64 =
     (typeof inner.base64 === 'string' && inner.base64) ||
     (typeof inner.base64Data === 'string' && inner.base64Data) ||
+    (typeof inner.contentBase64 === 'string' && inner.contentBase64) ||
+    (typeof inner.dataUrl === 'string' && inner.dataUrl) ||
     (typeof inner.data === 'string' && inner.data) ||
     (typeof inner.bytesBase64 === 'string' && inner.bytesBase64) ||
     '';
@@ -294,6 +367,22 @@ function extractBinaryFromRpcJson(
       mimeType,
       filename: fallbackName,
       size: Math.round((cleanB64.length * 3) / 4),
+    };
+  }
+
+  if (Array.isArray(inner.bytes) && inner.bytes.length > 0 && typeof inner.bytes[0] === 'number') {
+    const bytes = new Uint8Array(inner.bytes as number[]);
+    const cleanB64 = uint8ArrayToBase64(bytes);
+    const mimeType =
+      (typeof inner.mimeType === 'string' && inner.mimeType) ||
+      (typeof inner.mediaType === 'string' && inner.mediaType) ||
+      fallbackMime;
+    return {
+      base64Data: cleanB64,
+      dataUrl: `data:${mimeType};base64,${cleanB64}`,
+      mimeType,
+      filename: fallbackName,
+      size: bytes.length,
     };
   }
 
@@ -315,7 +404,8 @@ function extractBinaryFromRpcJson(
 
 /**
  * Downloads an image or binary file from the cloud server using Android native OkHttp first
- * (to bypass WebView Sec-Fetch-Site / CORS 403), then standard fetch(), then DSH workspaceFiles RPC.
+ * (to bypass WebView Sec-Fetch-Site / CORS 403), then standard fetch(), then DSH workspaceFiles
+ * RPC via native OkHttp / fetch.
  */
 export async function fetchCloudBinary(
   serverUrl: string | undefined,
@@ -328,9 +418,13 @@ export async function fetchCloudBinary(
     mimeType?: string;
   }
 ): Promise<FetchedCloudBinary> {
-  const candidates = buildCloudDownloadCandidates(serverUrl, opts);
+  const effectivePath = opts.filePath || extractCloudFilePath(opts.url);
+  const candidates = buildCloudDownloadCandidates(serverUrl, {
+    ...opts,
+    filePath: effectivePath,
+  });
   const base = (serverUrl || '').trim().replace(/\/+$/, '');
-  if (candidates.length === 0 && !(base && opts.filePath)) {
+  if (candidates.length === 0 && !(base && effectivePath)) {
     throw new Error('该文件缺少可下载的云端链接、路径或凭证 ID');
   }
 
@@ -342,6 +436,10 @@ export async function fetchCloudBinary(
       if (nativeRes) {
         if (nativeRes.ok && nativeRes.base64Data) {
           const filename = nativeRes.filename || opts.filename || guessNameFromUrl(url);
+          if (isUnexpectedHtmlResponse(nativeRes.mimeType, filename || url, nativeRes.base64Data)) {
+            lastErr = '目标链接返回网页而非文件';
+            continue;
+          }
           const mimeType =
             nativeRes.mimeType && nativeRes.mimeType !== 'application/octet-stream'
               ? nativeRes.mimeType
@@ -370,13 +468,17 @@ export async function fetchCloudBinary(
       const headerMime = (res.headers.get('content-type') || '').split(';')[0].trim();
       const buf = await res.arrayBuffer();
       const bytes = new Uint8Array(buf);
-      // Guard against SPA HTML error pages returned with 200 OK
-      if (headerMime === 'text/html' && !/\.html?$/i.test(opts.filename || url)) {
+      const base64Data = uint8ArrayToBase64(bytes);
+      const filename =
+        parseFilenameFromDisposition(res.headers.get('content-disposition')) ||
+        opts.filename ||
+        guessNameFromUrl(url);
+
+      if (isUnexpectedHtmlResponse(headerMime, filename || url, base64Data)) {
         lastErr = '目标链接返回网页而非文件';
         continue;
       }
-      const base64Data = uint8ArrayToBase64(bytes);
-      const filename = parseFilenameFromDisposition(res.headers.get('content-disposition')) || opts.filename || guessNameFromUrl(url);
+
       const mimeType =
         headerMime && headerMime !== 'application/octet-stream'
           ? headerMime
@@ -394,54 +496,105 @@ export async function fetchCloudBinary(
     }
   }
 
-  // Fallback for DeepSeek Harness workspaceFiles RPC (`workspaceFiles/readBytes` / `workspaceFiles/read`)
-  if (base && opts.filePath) {
-    const filename = opts.filename || opts.filePath.split('/').pop() || `relay-file-${Date.now()}`;
+  // Fallback for DeepSeek Harness workspaceFiles / session RPC via native OkHttp (bypassing Android CORS)
+  if (base && effectivePath) {
+    const filename =
+      opts.filename || effectivePath.split('/').pop() || `relay-file-${Date.now()}`;
     const mimeType = opts.mimeType || inferMimeTypeFromName(filename);
-    const rpcEndpoints = ['workspaceFiles/readBytes', 'workspaceFiles/read'];
+    const rpcEndpoints = ['workspaceFiles/readBytes', 'workspaceFiles/read', 'session/downloadFile'];
+    const argVariants: Record<string, unknown>[] = [
+      {
+        request: {
+          ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+          path: effectivePath,
+        },
+      },
+      {
+        ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+        path: effectivePath,
+      },
+    ];
+
     for (const ep of rpcEndpoints) {
       for (const prefix of ['/api', '/api/remote']) {
-        try {
-          const res = await fetch(`${base}${prefix}/${ep}`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              type: 'client-request',
-              rpcId: `dl-${Date.now()}`,
-              method: ep,
-              payload: {
-                args: {
-                  request: {
-                    sessionId: opts.sessionId || undefined,
-                    path: opts.filePath,
-                  },
-                },
-              },
-            }),
-            signal: AbortSignal.timeout(25000),
+        const rpcUrl = `${base}${prefix}/${ep}`;
+        for (const args of argVariants) {
+          const bodyJson = JSON.stringify({
+            type: 'client-request',
+            rpcId: `dl-${Date.now()}`,
+            method: ep,
+            payload: { args },
           });
-          if (!res.ok) continue;
-          const ct = (res.headers.get('content-type') || '').toLowerCase();
-          if (ct.includes('application/json')) {
-            const parsed = await res.json();
-            const extracted = extractBinaryFromRpcJson(parsed, filename, mimeType);
-            if (extracted) return extracted;
-          } else if (ct.includes('application/octet-stream') || ct.startsWith('image/') || ct.startsWith('audio/') || ct.startsWith('video/') || ct.includes('pdf')) {
-            const bytes = new Uint8Array(await res.arrayBuffer());
-            if (bytes.length > 0) {
-              const b64 = uint8ArrayToBase64(bytes);
-              const outMime = ct.split(';')[0].trim() === 'application/octet-stream' ? mimeType : ct.split(';')[0].trim();
-              return {
-                base64Data: b64,
-                dataUrl: `data:${outMime};base64,${b64}`,
-                mimeType: outMime,
-                filename,
-                size: bytes.length,
-              };
+
+          try {
+            const nativeRpc = await httpRequestNativeIfAvailable({
+              url: rpcUrl,
+              method: 'POST',
+              body: bodyJson,
+              contentType: 'application/json; charset=utf-8',
+              timeoutMs: 25000,
+            });
+            if (nativeRpc) {
+              if (!nativeRpc.ok) {
+                lastErr = `RPC ${ep} HTTP ${nativeRpc.status}`;
+                if (nativeRpc.status === 404 || nativeRpc.status === 405) break;
+                continue;
+              }
+              const ct = (nativeRpc.contentType || '').toLowerCase();
+              if (ct.includes('application/json') || nativeRpc.body.trim().startsWith('{')) {
+                try {
+                  const parsed = JSON.parse(nativeRpc.body);
+                  const extracted = extractBinaryFromRpcJson(parsed, filename, mimeType);
+                  if (extracted) return extracted;
+                } catch {
+                  // fall through
+                }
+              }
+              continue;
             }
+
+            const res = await fetch(rpcUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: bodyJson,
+              signal: AbortSignal.timeout(25000),
+            });
+            if (!res.ok) {
+              lastErr = `RPC ${ep} HTTP ${res.status}`;
+              if (res.status === 404 || res.status === 405) break;
+              continue;
+            }
+            const ct = (res.headers.get('content-type') || '').toLowerCase();
+            if (ct.includes('application/json')) {
+              const parsed = await res.json();
+              const extracted = extractBinaryFromRpcJson(parsed, filename, mimeType);
+              if (extracted) return extracted;
+            } else if (
+              ct.includes('application/octet-stream') ||
+              ct.startsWith('image/') ||
+              ct.startsWith('audio/') ||
+              ct.startsWith('video/') ||
+              ct.includes('pdf')
+            ) {
+              const bytes = new Uint8Array(await res.arrayBuffer());
+              if (bytes.length > 0) {
+                const b64 = uint8ArrayToBase64(bytes);
+                const outMime =
+                  ct.split(';')[0].trim() === 'application/octet-stream'
+                    ? mimeType
+                    : ct.split(';')[0].trim();
+                return {
+                  base64Data: b64,
+                  dataUrl: `data:${outMime};base64,${b64}`,
+                  mimeType: outMime,
+                  filename,
+                  size: bytes.length,
+                };
+              }
+            }
+          } catch (err) {
+            lastErr = err instanceof Error ? err.message : String(err);
           }
-        } catch (err) {
-          lastErr = err instanceof Error ? err.message : String(err);
         }
       }
     }
@@ -453,6 +606,11 @@ export async function fetchCloudBinary(
 function guessNameFromUrl(url: string): string {
   try {
     const parsed = new URL(url);
+    const pathParam = parsed.searchParams.get('path') || parsed.searchParams.get('name');
+    if (pathParam) {
+      const leaf = pathParam.split('/').filter(Boolean).pop();
+      if (leaf) return leaf;
+    }
     const seg = parsed.pathname.split('/').filter(Boolean).pop();
     if (seg && seg.includes('.')) return decodeURIComponent(seg);
   } catch {
@@ -476,7 +634,7 @@ function parseFilenameFromDisposition(header: string | null): string {
 }
 
 /**
- * Saves any attachment (local base64/dataUrl/textContent OR remote cloud url/receiptId)
+ * Saves any attachment (local base64/dataUrl/textContent OR remote cloud url/receiptId/filePath)
  * directly to Android Gallery/Downloads via native MediaStore, or browser download on Web.
  */
 export async function saveAttachmentToLocalDevice(
@@ -491,9 +649,11 @@ export async function saveAttachmentToLocalDevice(
     receiptId?: string;
     sessionId?: string;
     filePath?: string;
+    overwrite?: boolean;
+    preferFolder?: boolean;
   },
   serverUrl?: string
-): Promise<{ filename: string; location: string }> {
+): Promise<{ filename: string; location: string; savedToFolder?: boolean }> {
   const isBlobDataUrl = Boolean(att.dataUrl && att.dataUrl.startsWith('blob:'));
   let base64Data = att.base64Data || (isBlobDataUrl ? '' : extractRawBase64(att.dataUrl));
   let mimeType = att.mimeType || inferMimeTypeFromName(att.name);
@@ -505,11 +665,14 @@ export async function saveAttachmentToLocalDevice(
       filename,
       base64Data: uint8ArrayToBase64(bytes),
       mimeType,
+      preferFolder: att.preferFolder !== false,
+      overwrite: Boolean(att.overwrite),
     });
     if (nativeSaved?.ok) {
       return {
         filename: nativeSaved.filename || filename,
         location: nativeSaved.location || '手机本地存储',
+        savedToFolder: nativeSaved.savedToFolder,
       };
     }
     const blobUrl = URL.createObjectURL(att.rawFile);
@@ -530,14 +693,7 @@ export async function saveAttachmentToLocalDevice(
     base64Data = uint8ArrayToBase64(bytes);
   }
 
-  if (!base64Data && att.textContent !== undefined) {
-    const encoded = new TextEncoder().encode(att.textContent);
-    base64Data = uint8ArrayToBase64(encoded);
-    if (!mimeType || mimeType === 'application/octet-stream') {
-      mimeType = inferMimeTypeFromName(filename, 'text/plain');
-    }
-  }
-
+  // Always prefer downloading the real remote binary/file BEFORE falling back to textContent/previewText
   if (!base64Data && (att.url || att.receiptId || att.filePath)) {
     const fetched = await fetchCloudBinary(serverUrl, {
       url: att.url,
@@ -552,20 +708,31 @@ export async function saveAttachmentToLocalDevice(
     filename = fetched.filename || filename;
   }
 
+  if (!base64Data && att.textContent !== undefined) {
+    const encoded = new TextEncoder().encode(att.textContent);
+    base64Data = uint8ArrayToBase64(encoded);
+    if (!mimeType || mimeType === 'application/octet-stream') {
+      mimeType = inferMimeTypeFromName(filename, 'text/plain');
+    }
+  }
+
   if (!base64Data) {
     throw new Error('该文件暂无可下载的二进制或文本内容');
   }
 
-  // 1. Native Android APK: save directly to Pictures/Relay or Downloads/Relay
+  // 1. Native Android APK: saves directly to designated folder when authorized, or Pictures/Relay / Downloads/Relay
   const nativeSaved = await saveBinaryFileToDevice({
     filename,
     base64Data,
     mimeType,
+    preferFolder: att.preferFolder !== false,
+    overwrite: Boolean(att.overwrite),
   });
   if (nativeSaved?.ok) {
     return {
       filename: nativeSaved.filename || filename,
       location: nativeSaved.location || '手机本地存储',
+      savedToFolder: nativeSaved.savedToFolder,
     };
   }
 

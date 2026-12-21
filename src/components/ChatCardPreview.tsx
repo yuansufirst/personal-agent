@@ -39,7 +39,7 @@ export function ChatCardPreview(props: Props) {
     {open&&<CenteredDialog title={title} onClose={()=>setOpen(false)}><div className="relay-card-detail"><InteractiveCardRenderer {...props}
       onOpenBriefing={item=>{setOpen(false);props.onOpenBriefing(item)}}
       onAskAboutBriefing={item=>{setOpen(false);props.onAskAboutBriefing(item)}}
-      onPreviewFile={file=>{setOpen(false);props.onPreviewFile(file)}}
+      onPreviewFile={props.onPreviewFile?file=>{setOpen(false);props.onPreviewFile!(file)}:undefined}
       onAskAboutFile={file=>{setOpen(false);props.onAskAboutFile(file)}}
       onAskAboutMap={props.onAskAboutMap?item=>{setOpen(false);props.onAskAboutMap!(item)}:undefined}
       onExecuteDeviceAction={props.onExecuteDeviceAction?action=>{setOpen(false);props.onExecuteDeviceAction!(action)}:undefined}

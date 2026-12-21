@@ -17,8 +17,9 @@ import {
   resolveBoundValue,
   sanitizeA2UIImageUrl,
 } from '../services/a2uiProtocol';
-import { resolveCloudFileUrl } from '../services/fileTransfer';
+import { extractCloudFilePath, resolveCloudFileUrl } from '../services/fileTransfer';
 import { CenteredDialog } from './CenteredDialog';
+import { CloudImage } from './CloudMedia';
 
 const MAX_RENDER_DEPTH = 8;
 
@@ -27,7 +28,9 @@ const CHART_PALETTE = ['#1B6EF3', '#059669', '#D97706', '#7C3AED', '#0284C7', '#
 interface A2UIReadingCardProps {
   surface: A2UICardSurface;
   serverUrl?: string;
+  sessionId?: string;
   onOpenLightbox?: (img: { src: string; name: string }) => void;
+  onShowToast?: (msg: string) => void;
   /** When rendered inside a modal already, hide the expand trigger. */
   inDialog?: boolean;
 }
@@ -35,7 +38,9 @@ interface A2UIReadingCardProps {
 interface NodeRenderContext {
   surface: A2UICardSurface;
   serverUrl?: string;
+  sessionId?: string;
   onOpenLightbox?: (img: { src: string; name: string }) => void;
+  onShowToast?: (msg: string) => void;
 }
 
 function getChildIds(props: Record<string, unknown>): string[] {
@@ -100,16 +105,16 @@ const A2UIImageNode: React.FC<{
   node: A2UIComponentNode;
   ctx: NodeRenderContext;
 }> = ({ node, ctx }) => {
-  const [failed, setFailed] = useState(false);
   const rawUrl = resolveBoundString(node.props.url ?? node.props.src, ctx.surface.dataModel, 2048);
-  const resolved = rawUrl ? resolveCloudFileUrl(rawUrl, ctx.serverUrl) : '';
-  const safeSrc = sanitizeA2UIImageUrl(resolved || rawUrl);
+  const cloudPath = extractCloudFilePath(rawUrl);
+  const resolved = !cloudPath && rawUrl ? resolveCloudFileUrl(rawUrl, ctx.serverUrl) : '';
+  const safeSrc = cloudPath ? '' : sanitizeA2UIImageUrl(resolved || rawUrl);
   const alt =
     resolveBoundString(node.props.alt ?? node.props.label, ctx.surface.dataModel, 160) ||
     '图片预览';
   const caption = resolveBoundString(node.props.caption, ctx.surface.dataModel, 240);
 
-  if (!safeSrc || failed) {
+  if (!safeSrc && !cloudPath) {
     return (
       <div className="relay-a2ui-image-fallback">
         <FileText className="h-5 w-5" aria-hidden="true" />
@@ -120,20 +125,16 @@ const A2UIImageNode: React.FC<{
 
   return (
     <figure className="relay-a2ui-image-wrap">
-      <button
-        type="button"
-        className="relay-a2ui-image-btn"
-        onClick={() => ctx.onOpenLightbox?.({ src: safeSrc, name: alt })}
-        aria-label={`查看大图：${alt}`}
-      >
-        <img
-          src={safeSrc}
-          alt={alt}
-          referrerPolicy="no-referrer"
-          loading="lazy"
-          onError={() => setFailed(true)}
-        />
-      </button>
+      <CloudImage
+        src={safeSrc || undefined}
+        filePath={cloudPath}
+        sessionId={ctx.sessionId}
+        alt={alt}
+        serverUrl={ctx.serverUrl}
+        className="max-h-72 w-full rounded-xl object-contain"
+        onOpenLightbox={ctx.onOpenLightbox}
+        onShowToast={ctx.onShowToast}
+      />
       {caption && <figcaption className="relay-a2ui-caption">{caption}</figcaption>}
     </figure>
   );
@@ -922,12 +923,14 @@ const A2UINodeRenderer: React.FC<{
 export const A2UIReadingCard: React.FC<A2UIReadingCardProps> = React.memo(({
   surface,
   serverUrl,
+  sessionId,
   onOpenLightbox,
+  onShowToast,
   inDialog = false,
 }) => {
   const [expanded, setExpanded] = useState(false);
   const rootExists = Boolean(surface.rootId && surface.components[surface.rootId]);
-  const ctx: NodeRenderContext = { surface, serverUrl, onOpenLightbox };
+  const ctx: NodeRenderContext = { surface, serverUrl, sessionId, onOpenLightbox, onShowToast };
 
   const body = rootExists ? (
     <A2UINodeRenderer nodeId={surface.rootId} ctx={ctx} depth={0} visited={new Set()} />
@@ -977,7 +980,9 @@ export const A2UIReadingCard: React.FC<A2UIReadingCardProps> = React.memo(({
           <A2UIReadingCard
             surface={surface}
             serverUrl={serverUrl}
+            sessionId={sessionId}
             onOpenLightbox={onOpenLightbox}
+            onShowToast={onShowToast}
             inDialog
           />
         </CenteredDialog>

@@ -140,16 +140,16 @@ export const RELAY_CARDS_PROTOCOL_PROMPT = `请将以下「Relay 移动端卡片
     "mimeType": "application/pdf",
     "sourceNode": "cloud",
     "targetNode": "android",
-    "path": "/root/.dsh/im/weekly_report.pdf",
-    "downloadUrl": "/api/files/weekly_report.pdf",
-    "receiptId": "可选：dsh 文件凭证 ID",
+    "path": "/root/workspace/weekly_report.pdf",
+    "downloadUrl": "/api/relay/files/rf_xxx",
+    "receiptId": "可选：dsh 或 /api/relay/files 的文件 ID",
     "updatedAt": "刚刚",
     "status": "ready",
     "previewText": "文件摘要或前几行内容（可选）"
   }
 }
 \`\`\`
-（说明：当你要把云端生成的图片或任意文件发给我时，可直接输出 Markdown 图片 \`![说明](https://域名/路径或data:image/png;base64,...)\`，或输出上面的 \`type: "file"\` 卡片并填入 \`downloadUrl\` / \`receiptId\` / \`dataUrl\`，手机端会自动渲染图片/音视频预览并支持一键保存到相册或下载目录。）
+（说明：当你要把云端生成的图片或任意文件发给我时，推荐优先通过云端 \`/api/relay/files\` 发布拿到 \`/api/relay/files/<id>\`，然后在回复中直接输出 Markdown 图片 \`![说明](/api/relay/files/<id>)\` / 下载链接 \`[文件名](/api/relay/files/<id>)\`，或输出上面的 \`type: "file"\` 卡片并填入 \`downloadUrl\` / \`path\` / \`dataUrl\`；小图也支持直接内联 \`data:image/png;base64,...\`。手机端会自动拉取渲染图片/音视频预览；若我已授权手机指定文件夹，保存的文件会优先写入该目录，你也可以直接通过 \`relay-action\` 的 \`save_file\` / \`list_files\` / \`read_file\` 静默读写我的指定文件夹。）
 
 6. P1 动态阅读卡片（Google A2UI 声明式协议，纯展示 + 标签切换 + 表格 + 轻量图表 + 本地勾选清单 + 横向滑卡；支持直接穿插在正文段落之间内嵌展示，日常闲聊直接发纯文本即可；暂不使用滑块、动态计算器或复杂表单）：
 \`\`\`a2ui
