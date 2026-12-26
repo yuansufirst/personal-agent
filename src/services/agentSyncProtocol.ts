@@ -155,9 +155,10 @@ export interface AppStateSnapshotInput {
 }
 
 /**
- * Compact, hidden context header automatically prepended to outgoing prompts
- * so the cloud Agent always knows the user's latest Goals, Calendar/Reminders,
- * Feed items, and completion states without requiring manual user action.
+ * Compact, hidden context block appended when App state initializes or changes
+ * so the cloud Agent knows the user's latest Goals, Calendar/Reminders,
+ * Research items, Feed items, and Health progress without breaking KV prefix caches
+ * with per-second timestamps or redundant identical snapshots.
  */
 export function buildAppStateContextHeader(input: AppStateSnapshotInput): string {
   const { goals, briefings, healthLog, healthConfig, researchItems = [] } = input;
@@ -166,8 +167,12 @@ export function buildAppStateContextHeader(input: AppStateSnapshotInput): string
   const pendingReminders = activeReminders.filter((r) => !r.completed);
   const doneReminders = activeReminders.filter((r) => r.completed);
 
+  // Static header & instructions FIRST so any shared prefix remains cache-stable
   const lines: string[] = [
-    `[Relay App 自动状态同步 · ${new Date().toLocaleString('zh-CN', { hour12: false })}]`,
+    '[Relay App 自动状态同步]',
+    '科研写入规则: 用户提出或补充需要保留的科研想法、实验方案、论文笔记时，写入 Research：addResearch（category: idea | experiment | paper），修改已有条目用 updateResearch（优先 id，或 matchTitle 精确标题），删除用 deleteResearchIds（精确 id 或标题）。新增时 notes 写入实际内容；补充已有笔记用 appendNotes，不覆盖原文。只有明确重写完整笔记时才用 notes；notesTruncated=true 表示这里只展示了部分原文，不能用摘要覆盖完整笔记。科研条目与 Goals 目标、Feeds 文献简报分别维护，不能仅在聊天中声称已保存。普通问答不必创建条目。',
+    '科研同步示例: ```relay-sync {"addResearch":[{"title":"待验证的科研想法","category":"idea","notes":"研究问题、假设和验证方法"}],"updateResearch":[{"id":"已有条目id","appendNotes":"新增对照实验的设计和下一步验证方法","progress":25}],"deleteResearchIds":[]} ```',
+    '写入与删改指令: 如需自动向 App 新增/修改/删除提醒或日程、目标、科研条目、论文简报，请在回复末尾附带 ```relay-sync JSON 块（支持 addResearch / updateResearch / deleteResearchIds / addReminders / updateReminders / deleteReminderIds / completeReminderIds / addGoals / updateGoals / deleteGoalIds / completeMilestoneMatches / addBriefings / deleteBriefingIds / updateHealth）。新增或修改目标时请自动归类并设置 category（取值 health | productivity | interest | finance | others）。日程请尽量附带标准 ISO startTime/endTime，日历时间一过前端会自动移除，新增提醒会自动安排手机通知栏提醒。',
   ];
 
   // Calendar Schedules & Reminders
@@ -230,19 +235,14 @@ export function buildAppStateContextHeader(input: AppStateSnapshotInput): string
       category: item.category, status: item.status, progress: item.progress,
       notes: item.notes.slice(0, 3000), notesTruncated: item.notes.length > 3000, venueOrSource: item.venueOrSource, url: item.url })).join(' | ')
     : '无'));
-  lines.push('科研写入规则: 用户提出或补充需要保留的科研想法、实验方案、论文笔记时，写入 Research：addResearch（category: idea | experiment | paper），修改已有条目用 updateResearch（优先 id，或 matchTitle 精确标题），删除用 deleteResearchIds（精确 id 或标题）。新增时 notes 写入实际内容；补充已有笔记用 appendNotes，不覆盖原文。只有明确重写完整笔记时才用 notes；notesTruncated=true 表示这里只展示了部分原文，不能用摘要覆盖完整笔记。科研条目与 Goals 目标、Feeds 文献简报分别维护，不能仅在聊天中声称已保存。普通问答不必创建条目。');
-  lines.push('科研同步示例: ```relay-sync {"addResearch":[{"title":"待验证的科研想法","category":"idea","notes":"研究问题、假设和验证方法"}],"updateResearch":[{"id":"已有条目id","appendNotes":"新增对照实验的设计和下一步验证方法","progress":25}],"deleteResearchIds":[]} ```');
 
   // Today's health snapshot
   lines.push(
     `今日健康(${healthLog.dateKey}): 睡眠 ${healthLog.sleepHours.toFixed(1)}/${healthConfig.sleepGoalHours}h, 步数 ${healthLog.steps}/${healthConfig.stepsGoal}, 饮水 ${healthLog.waterCups}/${healthConfig.waterGoalCups}杯, 运动 ${healthLog.exerciseMinutes}m`
   );
 
-  lines.push(
-    '写入与删改指令: 如需自动向 App 新增/修改/删除提醒或日程、目标、科研条目、论文简报，请在回复末尾附带 ```relay-sync JSON 块（支持 addResearch / updateResearch / deleteResearchIds / addReminders / updateReminders / deleteReminderIds / completeReminderIds / addGoals / updateGoals / deleteGoalIds / completeMilestoneMatches / addBriefings / deleteBriefingIds / updateHealth）。新增或修改目标时请自动归类并设置 category（取值 health | productivity | interest | finance | others）。日程请尽量附带标准 ISO startTime/endTime，日历时间一过前端会自动移除，新增提醒会自动安排手机通知栏提醒。'
-  );
-
-  return `${lines.join('\n')}\n---\n`;
+  lines.push('[/Relay App 自动状态同步]');
+  return lines.join('\n');
 }
 
 export interface AppliedSyncSummary {

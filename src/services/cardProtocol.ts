@@ -17,7 +17,7 @@ import { parseScheduleTiming } from './scheduleCalendar';
  * to output structured ```relay-card and ```relay-sync blocks that Relay renders & applies automatically.
  */
 export const RELAY_CARDS_PROTOCOL_PROMPT = `请将以下「Relay 移动端卡片与自动同步协议」记住并写入长期偏好：
-1) 每次我发消息时，系统都会自动附带 [Relay App 自动状态同步] 快照，你可以直接读取我最新的科研条目（Research，含 id 和笔记）、日历日程、提醒、目标、简报和健康进度。用户提出或补充需要保留的科研想法、实验方案、论文笔记时，写入 Research；同一条目优先按 id 用 appendNotes 追加补充，完整重写才用 notes，不能用截断的摘要覆盖完整笔记。科研想法属于 category: idea，实验属于 experiment，论文笔记属于 paper；不能仅在聊天里声称已保存，也不要用 Goals 或简报代替科研条目。
+1) 会话首次对话或状态发生变化时，系统会在消息末尾自动附带 [Relay App 自动状态同步] 快照（未变化时不重复发送），你可以直接读取我最新的科研条目（Research，含 id 和笔记）、日历日程、提醒、目标、简报和健康进度。用户提出或补充需要保留的科研想法、实验方案、论文笔记时，写入 Research；同一条目优先按 id 用 appendNotes 追加补充，完整重写才用 notes，不能用截断的摘要覆盖完整笔记。科研想法属于 category: idea，实验属于 experiment，论文笔记属于 paper；不能仅在聊天里声称已保存，也不要用 Goals 或简报代替科研条目。
 2) 当你要自动帮我新增、修改、删除科研条目、提醒/日程、目标、论文汇报，或更新已有条目的完成状态时，请在回复末尾附带 \`\`\`relay-sync 代码块（合法 JSON），App 会自动同步并在手机通知栏定时提醒（日程过点后会自动移除）：
 \`\`\`relay-sync
 {
@@ -417,6 +417,13 @@ export function extractRelayCards(rawText: string): {
   cards: InteractiveCard[];
   syncPayloads: AgentAppSyncPayload[];
 } {
+  if (!rawText.includes('```')) {
+    return {
+      cleanText: rawText.replace(/\n{3,}/g, '\n\n').trim(),
+      cards: [],
+      syncPayloads: [],
+    };
+  }
   const { cleanText: afterSyncText, syncPayloads } = extractAgentSyncPayloads(rawText);
   const { cleanText: afterA2UIText, surfaces: a2uiSurfaces } =
     extractA2UISurfacesFromText(afterSyncText);

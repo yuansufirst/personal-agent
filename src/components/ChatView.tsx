@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
@@ -193,26 +193,75 @@ async function compressImageOptional(
   });
 }
 
+async function createPersistentImageThumbnail(file: File, maxDim = 640): Promise<string> {
+  if (file.size <= 160_000) {
+    return readFileAsDataUrl(file);
+  }
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    return await new Promise<string>((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          let { width, height } = img;
+          if (width > maxDim || height > maxDim) {
+            const scale = Math.min(maxDim / width, maxDim / height);
+            width = Math.max(1, Math.round(width * scale));
+            height = Math.max(1, Math.round(height * scale));
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            resolve(objectUrl);
+            return;
+          }
+          ctx.drawImage(img, 0, 0, width, height);
+          let dataUrl = canvas.toDataURL('image/jpeg', 0.74);
+          if (dataUrl.length >= 190_000) {
+            dataUrl = canvas.toDataURL('image/jpeg', 0.56);
+          }
+          URL.revokeObjectURL(objectUrl);
+          resolve(dataUrl);
+        } catch {
+          resolve(objectUrl);
+        }
+      };
+      img.onerror = () => resolve(objectUrl);
+      img.src = objectUrl;
+    });
+  } catch {
+    return objectUrl;
+  }
+}
+
 async function buildChatAttachment(file: File, compressImages: boolean): Promise<ChatAttachment> {
   const mimeType = file.type || inferMimeTypeFromName(file.name, 'application/octet-stream');
 
   if (mimeType.startsWith('image/')) {
     if (compressImages) {
       const compressed = await compressImageOptional(file);
+      const persistentPreview = compressed.dataUrl.startsWith('blob:')
+        ? await createPersistentImageThumbnail(compressed.file)
+        : compressed.dataUrl;
+      if (compressed.dataUrl.startsWith('blob:') && persistentPreview !== compressed.dataUrl) {
+        URL.revokeObjectURL(compressed.dataUrl);
+      }
       return {
         name: compressed.file.name || file.name || `image-${Date.now()}.jpg`,
         size: formatFileBytes(compressed.sizeBytes),
         sizeBytes: compressed.sizeBytes,
         mimeType: compressed.mimeType,
-        dataUrl: compressed.dataUrl,
+        dataUrl: persistentPreview,
         rawFile: compressed.file,
         direction: 'upload',
       };
     }
 
-    // Default: Original quality passthrough (原图直传, zero re-encoding or downscaling)
-    const previewUrl =
-      file.size <= 160_000 ? await readFileAsDataUrl(file) : URL.createObjectURL(file);
+    // Default: Original quality passthrough (原图直传 via rawFile), paired with a compact
+    // persistent thumbnail dataUrl so sent images still render after page reload/refresh.
+    const previewUrl = await createPersistentImageThumbnail(file);
     return {
       name: file.name || `image-${Date.now()}.jpg`,
       size: formatFileBytes(file.size),
@@ -254,6 +303,282 @@ async function buildChatAttachment(file: File, compressImages: boolean): Promise
     direction: 'upload',
   };
 }
+
+interface ChatMessageRowCallbacks
+  extends Pick<
+    ChatViewProps,
+    | 'onToggleSaveBriefing'
+    | 'onOpenBriefing'
+    | 'onAskAboutBriefing'
+    | 'onToggleReminder'
+    | 'onSnoozeReminder'
+    | 'onSyncReminder'
+    | 'onResolveApproval'
+    | 'onExecuteDeviceAction'
+    | 'onPreviewFile'
+    | 'onAskAboutFile'
+    | 'onAskAboutMap'
+    | 'onRecoverConnection'
+    | 'onShowToast'
+  > {
+  onOpenLightbox: (img: { src: string; name: string }) => void;
+  onSetConnectionDetail: (detail: string) => void;
+  onSetRecoveringConnection: (busy: boolean) => void;
+  onRevealFrame: () => void;
+}
+
+interface ChatMessageRowProps {
+  msg: ChatMessage;
+  serverUrl: string;
+  activeRemoteSessionId?: string;
+  revealFromStart: boolean;
+  isStreamingSession: boolean;
+  recoveringConnection: boolean;
+  callbacksRef: React.MutableRefObject<ChatMessageRowCallbacks>;
+}
+
+const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
+  ({
+    msg,
+    serverUrl,
+    activeRemoteSessionId,
+    revealFromStart,
+    isStreamingSession,
+    recoveringConnection,
+    callbacksRef,
+  }) => {
+    const cb = callbacksRef.current;
+    const isUser = msg.role === 'user';
+    const presentation = chatMessagePresentation(msg);
+    const displayedContent = isUser ? presentation.content : visibleAssistantText(presentation.content);
+    const assistantFlow = !isUser
+      ? splitAssistantMessageSegments(displayedContent, msg.cards)
+      : null;
+    const lastMarkdownIdx = assistantFlow
+      ? assistantFlow.segments.reduce(
+          (last, seg, i) => (seg.kind === 'markdown' ? i : last),
+          -1
+        )
+      : -1;
+
+    const renderInteractiveCard = (card: NonNullable<ChatMessage['cards']>[number], key: string) =>
+      card.type === 'a2ui' ? (
+        <A2UIReadingCard
+          key={key}
+          surface={card.data}
+          serverUrl={serverUrl}
+          sessionId={activeRemoteSessionId}
+          onOpenLightbox={cb.onOpenLightbox}
+          onShowToast={cb.onShowToast}
+        />
+      ) : card.type === 'file' ? (
+        <InteractiveCardRenderer
+          key={key}
+          card={card}
+          onToggleSaveBriefing={cb.onToggleSaveBriefing}
+          onOpenBriefing={cb.onOpenBriefing}
+          onAskAboutBriefing={cb.onAskAboutBriefing}
+          onToggleReminder={cb.onToggleReminder}
+          onSnoozeReminder={cb.onSnoozeReminder}
+          onSyncReminder={cb.onSyncReminder}
+          onResolveApproval={cb.onResolveApproval}
+          onExecuteDeviceAction={cb.onExecuteDeviceAction}
+          onPreviewFile={cb.onPreviewFile}
+          onAskAboutFile={cb.onAskAboutFile}
+          onAskAboutMap={cb.onAskAboutMap}
+          serverUrl={serverUrl}
+          sessionId={activeRemoteSessionId}
+          onOpenLightbox={cb.onOpenLightbox}
+          onShowToast={cb.onShowToast}
+        />
+      ) : (
+        <ChatCardPreview
+          key={key}
+          card={card}
+          onToggleSaveBriefing={cb.onToggleSaveBriefing}
+          onOpenBriefing={cb.onOpenBriefing}
+          onAskAboutBriefing={cb.onAskAboutBriefing}
+          onToggleReminder={cb.onToggleReminder}
+          onSnoozeReminder={cb.onSnoozeReminder}
+          onSyncReminder={cb.onSyncReminder}
+          onResolveApproval={cb.onResolveApproval}
+          onExecuteDeviceAction={cb.onExecuteDeviceAction}
+          onPreviewFile={cb.onPreviewFile}
+          onAskAboutFile={cb.onAskAboutFile}
+          onAskAboutMap={cb.onAskAboutMap}
+          serverUrl={serverUrl}
+          sessionId={activeRemoteSessionId}
+          onOpenLightbox={cb.onOpenLightbox}
+          onShowToast={cb.onShowToast}
+        />
+      );
+
+    return (
+      <motion.div
+        data-message-id={msg.id}
+        tabIndex={0}
+        aria-haspopup="menu"
+        initial={revealFromStart || msg.streaming ? { opacity: 0, y: 7 } : false}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+        className={
+          isUser
+            ? 'relay-message-row relay-message-row-user'
+            : 'relay-message-row relay-message-row-assistant group'
+        }
+      >
+        {isUser ? (
+          <div className="relay-user-message">
+            {msg.attachments?.length ? (
+              <div className="flex flex-wrap justify-end gap-2">
+                {msg.attachments.map((att, idx) => (
+                  <FileAttachmentCard
+                    key={idx}
+                    att={att}
+                    serverUrl={serverUrl}
+                    sessionId={activeRemoteSessionId}
+                    compact
+                    onOpenLightbox={cb.onOpenLightbox}
+                    onShowToast={cb.onShowToast}
+                  />
+                ))}
+              </div>
+            ) : null}
+            {(msg.content || msg.quote) && (
+              <div className="chat-bubble-user px-4 py-3 whitespace-pre-wrap break-words">
+                {msg.quote && (
+                  <button
+                    type="button"
+                    className="relay-sent-quote"
+                    onClick={() => {
+                      const element = [
+                        ...document.querySelectorAll<HTMLElement>('[data-message-id]'),
+                      ].find((el) => el.dataset.messageId === msg.quote!.messageId);
+                      element?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+                    }}
+                  >
+                    <strong>{msg.quote.author}</strong>
+                    <span>{msg.quote.content}</span>
+                  </button>
+                )}
+                {msg.content}
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="relay-assistant-message min-w-0">
+            <div className="relay-assistant-flow w-full min-w-0 space-y-3.5">
+              {assistantFlow &&
+                assistantFlow.segments.map((seg, idx) =>
+                  seg.kind === 'markdown' ? (
+                    <div
+                      key={`${msg.id}-md-${idx}`}
+                      className="chat-bubble-assistant text-[var(--relay-text)]"
+                    >
+                      <MarkdownMessage
+                        content={seg.text}
+                        streaming={Boolean(msg.streaming) && idx === lastMarkdownIdx}
+                        smoothReveal
+                        revealFromStart={revealFromStart}
+                        onRevealFrame={cb.onRevealFrame}
+                        serverUrl={serverUrl}
+                        sessionId={activeRemoteSessionId}
+                        onOpenLightbox={cb.onOpenLightbox}
+                        onShowToast={cb.onShowToast}
+                      />
+                    </div>
+                  ) : (
+                    <div key={`${msg.id}-slot-${seg.cardIndex}`} className="relay-inline-card-slot">
+                      {renderInteractiveCard(seg.card, `${msg.id}-inline-card-${seg.cardIndex}`)}
+                    </div>
+                  )
+                )}
+
+              {msg.attachments && msg.attachments.length > 0 && (
+                <div className="relay-assistant-card-group flex flex-wrap gap-2 pt-0.5">
+                  {msg.attachments.map((att, idx) => (
+                    <FileAttachmentCard
+                      key={`${msg.id}-aatt-${idx}`}
+                      att={att}
+                      serverUrl={serverUrl}
+                      sessionId={activeRemoteSessionId}
+                      onOpenLightbox={cb.onOpenLightbox}
+                      onShowToast={cb.onShowToast}
+                    />
+                  ))}
+                </div>
+              )}
+
+              {assistantFlow && assistantFlow.remainingCards.length > 0 && (
+                <div className="relay-assistant-card-group space-y-3.5 pt-0.5">
+                  {assistantFlow.remainingCards.map(({ card, cardIndex }) =>
+                    renderInteractiveCard(card, `${msg.id}-card-${cardIndex}`)
+                  )}
+                </div>
+              )}
+              {presentation.connectionError && (
+                <div className="relay-chat-connection-notice" role="status">
+                  <span>{displayedContent ? '连接中断，已保留收到的内容' : '暂时没连上'}</span>
+                  <div>
+                    {cb.onRecoverConnection && (
+                      <button
+                        type="button"
+                        disabled={recoveringConnection || isStreamingSession}
+                        onClick={async () => {
+                          cb.onSetRecoveringConnection(true);
+                          try {
+                            await cb.onRecoverConnection?.();
+                          } catch {
+                            cb.onShowToast('暂时无法恢复连接，请稍后重试');
+                          } finally {
+                            cb.onSetRecoveringConnection(false);
+                          }
+                        }}
+                      >
+                        {recoveringConnection ? '正在连接…' : '恢复连接'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => cb.onSetConnectionDetail(presentation.connectionError!)}
+                    >
+                      详情
+                    </button>
+                  </div>
+                </div>
+              )}
+              {msg.streaming && !displayedContent && !msg.cards?.length && (
+                <span className="relay-reply-waiting" role="status">
+                  <span className="relay-reply-waiting-dot" aria-hidden="true" />
+                  <span className="relay-reply-waiting-text">正在回复…</span>
+                </span>
+              )}
+              {msg.feedback && (
+                <span
+                  className="relay-message-feedback"
+                  aria-label={msg.feedback === 'like' ? '已赞同' : '已评价为不赞同'}
+                >
+                  {msg.feedback === 'like' ? <ThumbsUp /> : <ThumbsDown />}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+      </motion.div>
+    );
+  },
+  (prev, next) => {
+    if (prev.msg !== next.msg) return false;
+    if (prev.serverUrl !== next.serverUrl) return false;
+    if (prev.activeRemoteSessionId !== next.activeRemoteSessionId) return false;
+    if (prev.revealFromStart !== next.revealFromStart) return false;
+    if (prev.msg.connectionError || next.msg.connectionError) {
+      if (prev.recoveringConnection !== next.recoveringConnection) return false;
+      if (prev.isStreamingSession !== next.isStreamingSession) return false;
+    }
+    return true;
+  }
+);
 
 export const ChatView: React.FC<ChatViewProps> = ({
   messages,
@@ -423,6 +748,94 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setShowScrollDown(false);
   };
 
+  const scrollRafRef = useRef<number>(0);
+  const scheduleScrollToBottom = useCallback((smooth = false) => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    if (smooth) {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      return;
+    }
+    if (scrollRafRef.current) return;
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = 0;
+      const streamEl = scrollContainerRef.current;
+      if (streamEl && isNearBottomRef.current) {
+        streamEl.scrollTop = streamEl.scrollHeight;
+      }
+    });
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (scrollRafRef.current) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = 0;
+      }
+    },
+    []
+  );
+
+  // Track which message IDs belonged to initial/switched session history so only newly arriving
+  // or freshly recovered replies animate from start while history renders instantaneously.
+  const seenSessionIdRef = useRef<string>('');
+  const initialMsgIdsRef = useRef<Set<string>>(new Set());
+  if (seenSessionIdRef.current !== safeSession.id) {
+    seenSessionIdRef.current = safeSession.id;
+    initialMsgIdsRef.current = new Set(messages.map((m) => m.id));
+  } else if (initialMsgIdsRef.current.size === 0 && messages.length > 2) {
+    // Bulk remote history hydration (0 -> many messages) should appear cleanly without animating old rows
+    for (const m of messages) initialMsgIdsRef.current.add(m.id);
+  }
+
+  const [connectionDetail, setConnectionDetail] = useState('');
+  const [recoveringConnection, setRecoveringConnection] = useState(false);
+
+  const handleRevealFrame = useCallback(() => {
+    if (isNearBottomRef.current) {
+      scheduleScrollToBottom(false);
+    }
+  }, [scheduleScrollToBottom]);
+
+  const rowCallbacksRef = useRef<ChatMessageRowCallbacks>({
+    onToggleSaveBriefing,
+    onOpenBriefing,
+    onAskAboutBriefing,
+    onToggleReminder,
+    onSnoozeReminder,
+    onSyncReminder,
+    onResolveApproval,
+    onExecuteDeviceAction,
+    onPreviewFile,
+    onAskAboutFile,
+    onAskAboutMap,
+    onRecoverConnection,
+    onOpenLightbox: setLightboxImage,
+    onShowToast,
+    onSetConnectionDetail: setConnectionDetail,
+    onSetRecoveringConnection: setRecoveringConnection,
+    onRevealFrame: handleRevealFrame,
+  });
+  rowCallbacksRef.current = {
+    onToggleSaveBriefing,
+    onOpenBriefing,
+    onAskAboutBriefing,
+    onToggleReminder,
+    onSnoozeReminder,
+    onSyncReminder,
+    onResolveApproval,
+    onExecuteDeviceAction,
+    onPreviewFile,
+    onAskAboutFile,
+    onAskAboutMap,
+    onRecoverConnection,
+    onOpenLightbox: setLightboxImage,
+    onShowToast,
+    onSetConnectionDetail: setConnectionDetail,
+    onSetRecoveringConnection: setRecoveringConnection,
+    onRevealFrame: handleRevealFrame,
+  };
+
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
@@ -447,10 +860,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
       return;
     }
 
-    if (msgCountIncreased || (isStreaming && isNearBottomRef.current)) {
-      bottomRef.current?.scrollIntoView({ behavior: isStreaming ? 'auto' : 'smooth' });
+    if (msgCountIncreased) {
+      scheduleScrollToBottom(!isStreaming);
+    } else if (isStreaming && isNearBottomRef.current) {
+      scheduleScrollToBottom(false);
     }
-  }, [safeSession.id, messages, isStreaming]);
+  }, [safeSession.id, messages, isStreaming, scheduleScrollToBottom]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -684,8 +1099,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   };
 
-  const [connectionDetail,setConnectionDetail] = useState('');
-  const [recoveringConnection,setRecoveringConnection] = useState(false);
+  // connectionDetail & recoveringConnection states hoisted above rowCallbacksRef
   const isVoiceMode = listening || transcribing;
   const hasDraftToSend = input.trim().length > 0 || attachments.length > 0;
 
@@ -766,137 +1180,21 @@ export const ChatView: React.FC<ChatViewProps> = ({
             </motion.div>
           ) : (
             messages.map((msg) => {
-              const isUser = msg.role === 'user';
-              const presentation = chatMessagePresentation(msg);
-              const displayedContent = isUser ? presentation.content : visibleAssistantText(presentation.content);
-              const assistantFlow = !isUser
-                ? splitAssistantMessageSegments(displayedContent, msg.cards)
-                : null;
               const activeRemoteSessionId =
-                safeSession.remoteSessionId || (safeSession.source === 'remote' ? safeSession.id : undefined);
-              const renderInteractiveCard = (card: NonNullable<ChatMessage['cards']>[number], key: string) =>
-                card.type === 'a2ui' ? (
-                  <A2UIReadingCard
-                    key={key}
-                    surface={card.data}
-                    serverUrl={config.serverUrl}
-                    sessionId={activeRemoteSessionId}
-                    onOpenLightbox={setLightboxImage}
-                    onShowToast={onShowToast}
-                  />
-                ) : card.type === 'file' ? (
-                  <InteractiveCardRenderer
-                    key={key}
-                    card={card}
-                    onToggleSaveBriefing={onToggleSaveBriefing}
-                    onOpenBriefing={onOpenBriefing}
-                    onAskAboutBriefing={onAskAboutBriefing}
-                    onToggleReminder={onToggleReminder}
-                    onSnoozeReminder={onSnoozeReminder}
-                    onSyncReminder={onSyncReminder}
-                    onResolveApproval={onResolveApproval}
-                    onExecuteDeviceAction={onExecuteDeviceAction}
-                    onPreviewFile={onPreviewFile}
-                    onAskAboutFile={onAskAboutFile}
-                    onAskAboutMap={onAskAboutMap}
-                    serverUrl={config.serverUrl}
-                    sessionId={activeRemoteSessionId}
-                    onOpenLightbox={setLightboxImage}
-                    onShowToast={onShowToast}
-                  />
-                ) : (
-                  <ChatCardPreview
-                    key={key}
-                    card={card}
-                    onToggleSaveBriefing={onToggleSaveBriefing}
-                    onOpenBriefing={onOpenBriefing}
-                    onAskAboutBriefing={onAskAboutBriefing}
-                    onToggleReminder={onToggleReminder}
-                    onSnoozeReminder={onSnoozeReminder}
-                    onSyncReminder={onSyncReminder}
-                    onResolveApproval={onResolveApproval}
-                    onExecuteDeviceAction={onExecuteDeviceAction}
-                    onPreviewFile={onPreviewFile}
-                    onAskAboutFile={onAskAboutFile}
-                    onAskAboutMap={onAskAboutMap}
-                    serverUrl={config.serverUrl}
-                    sessionId={activeRemoteSessionId}
-                    onOpenLightbox={setLightboxImage}
-                    onShowToast={onShowToast}
-                  />
-                );
+                safeSession.remoteSessionId ||
+                (safeSession.source === 'remote' ? safeSession.id : undefined);
+              const isFreshMessage = !initialMsgIdsRef.current.has(msg.id);
               return (
-                <motion.div
+                <ChatMessageRow
                   key={msg.id}
-                  data-message-id={msg.id}
-                  tabIndex={0}
-                  aria-haspopup="menu"
-                  initial={{ opacity: 0, y: 8, scale: 0.97 }}
-                  animate={{ opacity: 1, y: 0, scale: 1 }}
-                  transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
-                  className={isUser ? 'relay-message-row relay-message-row-user' : 'relay-message-row relay-message-row-assistant group'}
-                >
-                  {isUser ? (
-                    <div className="relay-user-message">
-                      {msg.attachments?.length ? <div className="flex flex-wrap justify-end gap-2">{msg.attachments.map((att,idx)=><FileAttachmentCard key={idx} att={att} serverUrl={config.serverUrl} sessionId={activeRemoteSessionId} compact onOpenLightbox={setLightboxImage} onShowToast={onShowToast}/>)}</div> : null}
-                      {(msg.content || msg.quote) && <div className="chat-bubble-user px-4 py-3 whitespace-pre-wrap break-words">
-                        {msg.quote && <button type="button" className="relay-sent-quote" onClick={()=>{const element=[...document.querySelectorAll<HTMLElement>('[data-message-id]')].find(el=>el.dataset.messageId===msg.quote!.messageId);element?.scrollIntoView({block:'center',behavior:'smooth'});}}><strong>{msg.quote.author}</strong><span>{msg.quote.content}</span></button>}
-                        {msg.content}
-                      </div>}
-                    </div>
-                  ) : (
-                    <div className="relay-assistant-message min-w-0">
-                      <div className="relay-assistant-flow w-full min-w-0 space-y-3.5">
-                        {assistantFlow && assistantFlow.segments.map((seg, idx) =>
-                          seg.kind === 'markdown' ? (
-                            <div key={`${msg.id}-md-${idx}`} className="chat-bubble-assistant text-[var(--relay-text)]">
-                              <MarkdownMessage
-                                content={seg.text}
-                                serverUrl={config.serverUrl}
-                                sessionId={activeRemoteSessionId}
-                                onOpenLightbox={setLightboxImage}
-                                onShowToast={onShowToast}
-                              />
-                            </div>
-                          ) : (
-                            <div key={`${msg.id}-slot-${seg.cardIndex}`} className="relay-inline-card-slot">
-                              {renderInteractiveCard(seg.card, `${msg.id}-inline-card-${seg.cardIndex}`)}
-                            </div>
-                          )
-                        )}
-
-                        {msg.attachments && msg.attachments.length > 0 && (
-                          <div className="flex flex-wrap gap-2 pt-0.5">
-                            {msg.attachments.map((att, idx) => (
-                              <FileAttachmentCard
-                                key={`${msg.id}-aatt-${idx}`}
-                                att={att}
-                                serverUrl={config.serverUrl}
-                                sessionId={activeRemoteSessionId}
-                                onOpenLightbox={setLightboxImage}
-                                onShowToast={onShowToast}
-                              />
-                            ))}
-                          </div>
-                        )}
-
-                        {assistantFlow && assistantFlow.remainingCards.length > 0 && (
-                          <div className="space-y-3.5 pt-0.5">
-                            {assistantFlow.remainingCards.map(({ card, cardIndex }) =>
-                              renderInteractiveCard(card, `${msg.id}-card-${cardIndex}`)
-                            )}
-                          </div>
-                        )}
-                        {presentation.connectionError && <div className="relay-chat-connection-notice" role="status"><span>{displayedContent ? '连接中断，已保留收到的内容' : '暂时没连上'}</span><div>
-                          {onRecoverConnection && <button type="button" disabled={recoveringConnection || isStreaming} onClick={async()=>{setRecoveringConnection(true);try{await onRecoverConnection();}catch{onShowToast('暂时无法恢复连接，请稍后重试');}finally{setRecoveringConnection(false);}}}>{recoveringConnection?'正在连接…':'恢复连接'}</button>}
-                          <button type="button" onClick={()=>setConnectionDetail(presentation.connectionError!)}>详情</button>
-                        </div></div>}
-                        {msg.streaming && !displayedContent && !msg.cards?.length && <span className="relay-reply-waiting" role="status">正在回复…</span>}
-                        {msg.feedback && <span className="relay-message-feedback" aria-label={msg.feedback==='like'?'已赞同':'已评价为不赞同'}>{msg.feedback==='like'?<ThumbsUp/>:<ThumbsDown/>}</span>}
-                      </div>
-                    </div>
-                  )}
-                </motion.div>
+                  msg={msg}
+                  serverUrl={config.serverUrl}
+                  activeRemoteSessionId={activeRemoteSessionId}
+                  revealFromStart={isFreshMessage}
+                  isStreamingSession={isStreaming}
+                  recoveringConnection={recoveringConnection}
+                  callbacksRef={rowCallbacksRef}
+                />
               );
             })
           )}

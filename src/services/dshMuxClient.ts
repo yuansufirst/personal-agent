@@ -792,7 +792,22 @@ function extractMediaAttachments(
     const obj = node as Record<string, unknown>;
     push(buildAttachmentFromPart(obj, serverUrl, sessionId));
 
-    for (const key of ['parts', 'content', 'attachments', 'files', 'images', 'media', 'artifacts', 'output', 'result']) {
+    for (const key of [
+      'parts',
+      'content',
+      'attachments',
+      'submittedAttachments',
+      'submitted_attachments',
+      'files',
+      'images',
+      'media',
+      'artifacts',
+      'output',
+      'result',
+      'message',
+      'data',
+      'payload',
+    ]) {
       if (obj[key] && typeof obj[key] === 'object') {
         for (const a of extractMediaAttachments(obj[key], serverUrl, sessionId, depth + 1)) {
           push(a);
@@ -1326,32 +1341,36 @@ export async function listDshSessions(config: ConnectionConfig): Promise<RemoteS
 }
 
 /**
- * 剥掉客户端自动注入的隐藏前缀（App 状态同步头 / 设备情境块）。
+ * 剥掉客户端自动注入的隐藏上下文块（App 状态同步块 / 设备情境块）。
  *
- * 真实消息的顺序是「App 状态头 → 情境块 → 正文」：先剥 App 头，情境块才露到开头，
- * 所以这里必须循环剥到文本稳定，而不是每个正则只从开头匹配一次。
- * 情境块靠成对标签定界（可出现在任意位置），不依赖 `\n---\n` 分隔，避免把正文当分隔符吃掉。
+ * 同时兼容：
+ * - 新版尾注格式：「正文 → [Relay App 自动状态同步]...[/Relay App 自动状态同步] → [手机实时情境]...[/手机实时情境]」
+ *   （将常变日期/时间与动态状态置于末尾，避免破坏前缀 KV 缓存）
+ * - 旧版前置格式：「[Relay App 自动状态同步 ...]...---\n → [手机实时情境]...[/手机实时情境] → 正文」
  */
 export function stripAutoInjectedHeaders(text: string): string {
-  const headerRes = [
-    // App 状态同步头：多行快照，以注入器统一追加的 --- 行结束
+  const leadingHeaderRes = [
+    // 旧版 App 状态同步头：多行快照，以注入器统一追加的 --- 行结束
     /^\[Relay App 自动状态同步[^\]]*\][\s\S]*?\n---\n/i,
     // 历史版本的设备上下文头（同样以 --- 结束）
     /^\[(?:设备实时上下文|手机实时上下文|Relay 设备上下文)[^\]]*\][\s\S]*?\n---\n/i,
   ];
-  // 情境块：[手机实时情境] … [/手机实时情境]，成对出现，整段去掉（位置不限，允许重复出现）
-  const ctxBlockRe =
-    /\[(?:手机|设备)?实时(?:情境|上下文)\][\s\S]*?\[\/(?:手机|设备)?实时(?:情境|上下文)\][ \t]*\n*/gi;
+  // 成对标签定界的块（可出现在开头或末尾，允许重复出现）
+  const pairedBlockRes = [
+    /\n*\[Relay App 自动状态同步[^\]]*\][\s\S]*?\[\/Relay App 自动状态同步\][ \t]*\n*/gi,
+    /\n*\[(?:手机|设备)?实时(?:情境|上下文)\][\s\S]*?\[\/(?:手机|设备)?实时(?:情境|上下文)\][ \t]*\n*/gi,
+  ];
 
   let out = text;
   for (let guard = 0; guard < 8; guard += 1) {
-    // 允许前面有空行/空白，`^` 锚点才有机会命中
     const trimmed = out.replace(/^\s+/, '');
     let next = trimmed;
-    for (const re of headerRes) {
+    for (const re of leadingHeaderRes) {
       next = next.replace(re, '');
     }
-    next = next.replace(ctxBlockRe, '');
+    for (const re of pairedBlockRes) {
+      next = next.replace(re, '\n');
+    }
     if (next === trimmed) break;
     out = next;
   }
@@ -1437,27 +1456,49 @@ interface FollowRecordEvent {
 }
 
 /** `next-turn` inbox entries include both user messages and internal scheduler prompts. */
-function userTextFromEvent(ev: FollowRecordEvent | null | undefined): string {
-  if (!ev?.data) return '';
+function userPayloadFromEvent(
+  ev: FollowRecordEvent | null | undefined,
+  serverUrl?: string,
+  sessionId?: string
+): { text: string; attachments: ChatAttachment[] } {
+  if (!ev?.data) return { text: '', attachments: [] };
   const target = ev.data.target;
-  if (target && target !== 'next-turn') return '';
+  if (target && target !== 'next-turn') return { text: '', attachments: [] };
   const inserted = ev.data.inserted;
-  if (!Array.isArray(inserted)) return '';
+  if (!Array.isArray(inserted)) return { text: '', attachments: [] };
   const texts: string[] = [];
+  const attachments: ChatAttachment[] = [];
+  const seenAtt = new Set<string>();
+  const pushAtt = (att: ChatAttachment) => {
+    const normalized: ChatAttachment = { ...att, direction: 'upload' };
+    const key = `${normalized.receiptId || ''}|${normalized.url || ''}|${normalized.filePath || ''}|${normalized.name}|${normalized.dataUrl?.slice(0, 48) || ''}`;
+    if (seenAtt.has(key)) return;
+    seenAtt.add(key);
+    attachments.push(normalized);
+  };
+
   for (const item of inserted) {
     const blocks = item?.content;
-    if (!Array.isArray(blocks)) continue;
     const itemTexts: string[] = [];
-    for (const block of blocks) {
-      if (block && block.type === 'text' && typeof block.text === 'string') {
-        itemTexts.push(block.text);
+    if (Array.isArray(blocks)) {
+      for (const block of blocks) {
+        if (block && block.type === 'text' && typeof block.text === 'string') {
+          itemTexts.push(block.text);
+        }
       }
     }
     const itemText = itemTexts.join('\n');
     // Filter each entry separately: a splice can also contain a real user message.
-    if (!isScheduledReminderPrompt(itemText, item.source)) texts.push(itemText);
+    if (isScheduledReminderPrompt(itemText, item?.source)) continue;
+    if (itemText) texts.push(itemText);
+    for (const att of extractMediaAttachments(item, serverUrl, sessionId)) {
+      pushAtt(att);
+    }
   }
-  return stripAutoInjectedHeaders(texts.join('\n')).trim();
+  return {
+    text: stripAutoInjectedHeaders(texts.join('\n')).trim(),
+    attachments,
+  };
 }
 
 function readFollowRecords(raw: unknown): unknown[] {
@@ -1506,20 +1547,47 @@ export function extractMessagesFromFollowRecords(
       .map((target) => [target.messageSeq, target])
   );
   const out: ChatMessage[] = [];
-  let current: { turn?: number; text: string; ts?: number; seq?: number } | null = null;
+  let current: {
+    turn?: number;
+    text: string;
+    ts?: number;
+    seq?: number;
+    attachments: ChatAttachment[];
+  } | null = null;
   let pendingTurn: number | undefined;
+
+  const appendUniqueAttachments = (target: ChatAttachment[], incoming: ChatAttachment[]) => {
+    if (incoming.length === 0) return;
+    const seen = new Set(
+      target.map(
+        (a) => `${a.receiptId || ''}|${a.url || ''}|${a.filePath || ''}|${a.name}|${a.dataUrl?.slice(0, 48) || ''}`
+      )
+    );
+    for (const att of incoming) {
+      const key = `${att.receiptId || ''}|${att.url || ''}|${att.filePath || ''}|${att.name}|${att.dataUrl?.slice(0, 48) || ''}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        target.push(att);
+      }
+    }
+  };
 
   const flush = () => {
     if (!current) return;
     const text = current.text.trim();
-    if (text) {
+    if (text || current.attachments.length > 0) {
       const parsed = extractRelayCards(text);
       out.push({
         id: `hist-rec-${sessionId || 'session'}-t${current.turn ?? 'x'}-${out.length}`,
         role: 'assistant',
-        content: parsed.cleanText || (parsed.syncPayloads.length ? '已同步到 App' : text),
+        content:
+          parsed.cleanText ||
+          (parsed.syncPayloads.length
+            ? '已同步到 App'
+            : text || (current.attachments.length > 0 ? '已为你发送以下文件：' : '')),
         cards: parsed.cards.length > 0 ? parsed.cards : undefined,
         syncPayloads: parsed.syncPayloads.length > 0 ? parsed.syncPayloads : undefined,
+        attachments: current.attachments.length > 0 ? current.attachments : undefined,
         timestamp: formatShortTime(current.ts),
         turnId: current.turn,
         seq: current.seq,
@@ -1547,13 +1615,14 @@ export function extractMessagesFromFollowRecords(
       continue;
     }
     if (type === 'agent/inbox/spliced') {
-      const userText = userTextFromEvent(ev);
-      if (userText) {
+      const userPayload = userPayloadFromEvent(ev, serverUrl, sessionId);
+      if (userPayload.text || userPayload.attachments.length > 0) {
         flush();
         out.push({
           id: `hist-rec-user-${sessionId || 'session'}-${out.length}`,
           role: 'user',
-          content: userText,
+          content: userPayload.text,
+          attachments: userPayload.attachments.length > 0 ? userPayload.attachments : undefined,
           timestamp: formatShortTime(ev?.time),
         });
       }
@@ -1561,15 +1630,17 @@ export function extractMessagesFromFollowRecords(
     }
     if (type !== 'assistant/message') continue;
     const text = assistantTextFromEvent(ev);
-    if (!text) continue;
+    const asstAtts = extractMediaAttachments(ev?.data?.message ?? ev?.data, serverUrl, sessionId);
+    if (!text && asstAtts.length === 0) continue;
     const turn: number | undefined = turnOfEvent ?? pendingTurn ?? (current ? current.turn : undefined);
     if (!current || current.turn !== turn) {
       flush();
-      current = { turn, text, ts: ev?.time, seq: readEventSeq(ev) };
+      current = { turn, text, ts: ev?.time, seq: readEventSeq(ev), attachments: [...asstAtts] };
     } else {
       // dsh 每个 step 提交一条完整的 assistant/message；同一轮里后到的就是更完整的版本，
       // 直接覆盖而不是拼接，避免重连快照把一轮拆成多条/重复文本。
-      current.text = text;
+      if (text) current.text = text;
+      appendUniqueAttachments(current.attachments, asstAtts);
       if (ev?.time) current.ts = ev.time;
       const seq = readEventSeq(ev);
       if (seq !== undefined) current.seq = seq;
@@ -1866,7 +1937,63 @@ function messageFingerprintKey(m: ChatMessage): string {
   return `${m.role}:${normalizeMessageFingerprint(m.content)}:${m.attachments?.length || 0}`;
 }
 
-/** 同一轮/同一句话的本地气泡与快照合并：保留本地元数据，文本取更完整的一方。 */
+function messageTextKey(m: ChatMessage): string {
+  const norm = normalizeMessageFingerprint(m.content);
+  return norm ? `${m.role}:${norm}` : '';
+}
+
+function mergeAttachmentLists(
+  existing?: ChatAttachment[],
+  incoming?: ChatAttachment[]
+): ChatAttachment[] | undefined {
+  if (!incoming || incoming.length === 0) return existing;
+  if (!existing || existing.length === 0) return incoming;
+
+  const usedExisting = new Set<number>();
+  const merged = incoming.map((inc, idx) => {
+    let matchIdx = existing.findIndex(
+      (ex, i) =>
+        !usedExisting.has(i) &&
+        ((inc.receiptId && ex.receiptId && inc.receiptId === ex.receiptId) ||
+          (inc.filePath && ex.filePath && inc.filePath === ex.filePath) ||
+          (inc.url && ex.url && inc.url === ex.url) ||
+          (inc.name && ex.name && inc.name === ex.name))
+    );
+    if (matchIdx < 0 && existing.length === incoming.length && !usedExisting.has(idx)) {
+      matchIdx = idx;
+    }
+    if (matchIdx < 0) return inc;
+    usedExisting.add(matchIdx);
+    const ex = existing[matchIdx];
+    const exUsableDataUrl = ex.dataUrl && !ex.dataUrl.startsWith('blob:') ? ex.dataUrl : undefined;
+    const incUsableDataUrl = inc.dataUrl && !inc.dataUrl.startsWith('blob:') ? inc.dataUrl : undefined;
+    return {
+      ...ex,
+      ...inc,
+      name: inc.name && !inc.name.startsWith('cloud-file.') ? inc.name : ex.name || inc.name,
+      size: inc.size && inc.size !== '云端附件' ? inc.size : ex.size || inc.size,
+      sizeBytes: inc.sizeBytes ?? ex.sizeBytes,
+      mimeType: inc.mimeType || ex.mimeType,
+      dataUrl: incUsableDataUrl || exUsableDataUrl || ex.dataUrl || inc.dataUrl,
+      base64Data: inc.base64Data || ex.base64Data,
+      url: inc.url || ex.url,
+      receiptId: inc.receiptId || ex.receiptId,
+      sessionId: inc.sessionId || ex.sessionId,
+      filePath: inc.filePath || ex.filePath,
+      rawFile: ex.rawFile || inc.rawFile,
+      direction: ex.direction || inc.direction,
+    };
+  });
+
+  // Keep any unmatched local attachments that were not echoed back in the remote payload
+  existing.forEach((ex, i) => {
+    if (!usedExisting.has(i)) merged.push(ex);
+  });
+
+  return merged;
+}
+
+/** 同一轮/同一句话的本地气泡与快照合并：保留本地元数据与附件预览，文本取更完整的一方。 */
 function mergeChatMessage(existing: ChatMessage, incoming: ChatMessage): ChatMessage {
   // 快照里的 user 文本可能带着注入的 App 状态头/情境块；不先剥掉，它会因为「更长」而覆盖干净的本地气泡。
   const existingContent =
@@ -1879,7 +2006,7 @@ function mergeChatMessage(existing: ChatMessage, incoming: ChatMessage): ChatMes
     id: existing.id || incoming.id,
     content: incoming.replyReceipt || incomingContent.length >= existingContent.length
       ? incomingContent : existingContent,
-    attachments: incoming.attachments?.length ? incoming.attachments : existing.attachments,
+    attachments: mergeAttachmentLists(existing.attachments, incoming.attachments),
     cards: incoming.cards?.length ? incoming.cards : existing.cards,
     syncPayloads: incoming.syncPayloads?.length ? incoming.syncPayloads : existing.syncPayloads,
     quote: incoming.quote || existing.quote,
@@ -1925,53 +2052,127 @@ export function mergeHistoryLists(
   }
 
   if (preferIncomingOrder) {
-    // 以服务端快照顺序为准（它才是会话真实顺序），本地消息只用于补元数据
+    // 以服务端快照顺序为准（它才是会话真实顺序），本地消息用于补元数据与本地图片附件预览
     const localUsed = new Set<number>();
-    const findLocal = (msg: ChatMessage): ChatMessage | undefined => {
+    const localToResultIdx = new Map<number, number>();
+    const findLocal = (msg: ChatMessage): { msg: ChatMessage; idx: number } | undefined => {
       if (msg.role === 'assistant' && typeof msg.turnId === 'number') {
         const idx = existing.findIndex(
           (m, i) => !localUsed.has(i) && m.role === 'assistant' && m.turnId === msg.turnId
         );
         if (idx >= 0) {
           localUsed.add(idx);
-          return existing[idx];
+          return { msg: existing[idx], idx };
         }
       }
       const key = messageFingerprintKey(msg);
-      const idx = existing.findIndex(
+      const exactIdx = existing.findIndex(
         (m, i) => !localUsed.has(i) && messageFingerprintKey(m) === key
       );
-      if (idx < 0) return undefined;
-      localUsed.add(idx);
-      return existing[idx];
+      if (exactIdx >= 0) {
+        localUsed.add(exactIdx);
+        return { msg: existing[exactIdx], idx: exactIdx };
+      }
+      // 远端快照可能未回传用户附件（导致附件数为 0 而本地为 1+），退回按纯文本指纹对齐并保留附件
+      const textKey = messageTextKey(msg);
+      if (textKey) {
+        const textIdx = existing.findIndex(
+          (m, i) => !localUsed.has(i) && messageTextKey(m) === textKey
+        );
+        if (textIdx >= 0) {
+          localUsed.add(textIdx);
+          return { msg: existing[textIdx], idx: textIdx };
+        }
+      }
+      // 纯图片/纯文件消息（无正文）：按附件名或顺序与本地纯附件用户消息对齐
+      if (msg.role === 'user' && !textKey && msg.attachments?.length) {
+        const attNames = new Set(msg.attachments.map((a) => a.name).filter(Boolean));
+        let attIdx = existing.findIndex(
+          (m, i) =>
+            !localUsed.has(i) &&
+            m.role === 'user' &&
+            !messageTextKey(m) &&
+            Boolean(m.attachments?.some((a) => attNames.has(a.name)))
+        );
+        if (attIdx < 0) {
+          attIdx = existing.findIndex(
+            (m, i) =>
+              !localUsed.has(i) &&
+              m.role === 'user' &&
+              !messageTextKey(m) &&
+              Boolean(m.attachments?.length)
+          );
+        }
+        if (attIdx >= 0) {
+          localUsed.add(attIdx);
+          return { msg: existing[attIdx], idx: attIdx };
+        }
+      }
+      return undefined;
     };
-    const result = incoming.map((msg) => {
+
+    const result = incoming.map((msg, resIdx) => {
       const local = findLocal(msg);
-      return local ? mergeChatMessage(local, msg) : { ...msg };
+      if (local) {
+        localToResultIdx.set(local.idx, resIdx);
+        return mergeChatMessage(local.msg, msg);
+      }
+      return { ...msg };
     });
-    // 服务端快照是唯一真相：本地消息只要在快照里有对应（turnId 或指纹）就已被消费；
-    // 剩下的只保留「还没落盘」的极少数：正在流式的助手气泡，以及最后一条刚发出的用户消息。
-    // 其余一律丢弃，避免回到前台补同步时把旧历史重新追加一遍。
+
+    // 服务端快照若完全省略了「仅发图片/文件、无文字」的用户回合，把这类本地附件气泡插回它原本对应的助手回复之前
+    const insertions: Array<{ beforeResultIdx: number; msg: ChatMessage }> = [];
     const lastLocalIndex = existing.length - 1;
     existing.forEach((m, i) => {
       if (localUsed.has(i)) return;
       if (m.role === 'assistant' && m.streaming) return;
+      if (m.role === 'user' && m.attachments?.length && !messageTextKey(m)) {
+        let anchorIdx = -1;
+        for (let next = i + 1; next < existing.length; next++) {
+          const mapped = localToResultIdx.get(next);
+          if (mapped !== undefined) {
+            anchorIdx = mapped;
+            break;
+          }
+        }
+        if (anchorIdx >= 0) {
+          insertions.push({ beforeResultIdx: anchorIdx, msg: { ...m } });
+          return;
+        }
+        if (i === lastLocalIndex) {
+          result.push({ ...m });
+        }
+        return;
+      }
       if (m.role === 'user' && i === lastLocalIndex) {
         result.push({ ...m });
       }
     });
+
+    // 从后往前插入，保持相对顺序且不偏移前面已算好的位置
+    for (let k = insertions.length - 1; k >= 0; k--) {
+      const { beforeResultIdx, msg } = insertions[k];
+      result.splice(beforeResultIdx, 0, msg);
+    }
     return result;
   }
 
   const merged = existing.map((m) => ({ ...m }));
   const turnIndex = new Map<number, number>();
   const fingerprintIndex = new Map<string, number[]>();
+  const textKeyIndex = new Map<string, number[]>();
   merged.forEach((m, i) => {
     if (m.role === 'assistant' && typeof m.turnId === 'number') turnIndex.set(m.turnId, i);
     const key = messageFingerprintKey(m);
     const bucket = fingerprintIndex.get(key) || [];
     bucket.push(i);
     fingerprintIndex.set(key, bucket);
+    const tKey = messageTextKey(m);
+    if (tKey) {
+      const tBucket = textKeyIndex.get(tKey) || [];
+      tBucket.push(i);
+      textKeyIndex.set(tKey, tBucket);
+    }
   });
 
   let maxExistingTurn = merged.reduce(
@@ -1993,6 +2194,16 @@ export function mergeHistoryLists(
       merged[match] = mergeChatMessage(merged[match], msg);
       consumed.add(match);
       continue;
+    }
+    const tKey = messageTextKey(msg);
+    if (tKey) {
+      const tBucket = textKeyIndex.get(tKey) || [];
+      const textMatch = tBucket.find((idx) => !consumed.has(idx));
+      if (textMatch !== undefined) {
+        merged[textMatch] = mergeChatMessage(merged[textMatch], msg);
+        consumed.add(textMatch);
+        continue;
+      }
     }
     // streaming 占位气泡没有 turn id：让新到的最终气泡接管它，避免出现两条
     if (msg.role === 'assistant' && typeof msg.turnId === 'number') {
@@ -2027,6 +2238,10 @@ export function mergeHistoryLists(
       turnIndex.set(msg.turnId, merged.length);
     }
     fingerprintIndex.set(key, [...bucket, merged.length]);
+    if (tKey) {
+      const tBucket = textKeyIndex.get(tKey) || [];
+      textKeyIndex.set(tKey, [...tBucket, merged.length]);
+    }
     merged.push({ ...msg });
   }
   return merged;
@@ -2123,8 +2338,8 @@ export async function loadDshSessionHistory(
         resolve(collected);
       };
 
-      // Give Cloudflare Tunnel + larger histories up to 7s to deliver opening snapshot frames
-      const timer = window.setTimeout(finish, 7000);
+      // Give Cloudflare Tunnel + larger histories up to 5.5s to deliver opening snapshot frames
+      const timer = window.setTimeout(finish, 5500);
 
       try {
         ws = createDshWebSocket(wsUrl);
@@ -2154,13 +2369,15 @@ export async function loadDshSessionHistory(
                 ...extractMessagesFromFollowRecords(item, config.serverUrl, cleanId),
                 ...extractHistoryMessagesFromSnapshot(item, config.serverUrl, cleanId),
               ];
+              const snapStatus = inspectSnapshotStatus(item);
               if (msgs.length > 0 || receivedSnapshot) {
                 collected = mergeHistoryLists(collected, msgs);
                 window.clearTimeout(settleDebounce);
-                settleDebounce = window.setTimeout(finish, 450);
-              } else if (inspectSnapshotStatus(item) === 'idle' && collected.length > 0) {
+                const settleMs = receivedSnapshot ? (snapStatus === 'idle' ? 90 : 160) : 260;
+                settleDebounce = window.setTimeout(finish, settleMs);
+              } else if (snapStatus === 'idle' && collected.length > 0) {
                 window.clearTimeout(settleDebounce);
-                settleDebounce = window.setTimeout(finish, 180);
+                settleDebounce = window.setTimeout(finish, 90);
               }
             },
             onEnd: finish,
@@ -2189,7 +2406,7 @@ export async function loadDshSessionHistory(
 
   for (const candidate of httpCandidates) {
     try {
-      const res = await callDshHttpUnary(config, candidate.endpoint, candidate.body, undefined, 10000);
+      const res = await callDshHttpUnary(config, candidate.endpoint, candidate.body, undefined, 6000);
       const msgs = mergeHistoryLists(
         extractMessagesFromFollowRecords(res, config.serverUrl, cleanId),
         extractHistoryMessagesFromSnapshot(res, config.serverUrl, cleanId)
@@ -2274,7 +2491,7 @@ export function followDshSessionLive(
 
     connectTimer = window.setTimeout(
       () => finish(new Error('接续回合超时：WebSocket 未连上')),
-      12000
+      8000
     );
 
     try {
@@ -2319,14 +2536,14 @@ export function followDshSessionLive(
                   finish();
                   return;
                 }
-                // 没有进行中的 attempt：可能回合刚好结束，也可能刚排队还没 turn/start。
-                // 给一个短窗口等 turn/start；窗口内没动静就收尾，交给快照同步取最终内容。
+                // 没有进行中的 attempt：若快照已明确 idle 则快速收尾，否则给一个短窗口等排队回合 turn/start。
                 if (lastTurnMarkerFromRecords(item) !== 'start') {
                   window.clearTimeout(endGraceTimer);
+                  const graceMs = inspectSnapshotStatus(item) === 'idle' ? 450 : 4500;
                   endGraceTimer = window.setTimeout(() => {
                     onUpdate({ turnId: currentTurn, liveText: accumulated || undefined, done: true });
                     finish();
-                  }, 12000);
+                  }, graceMs);
                 }
                 continue;
               }
@@ -2377,11 +2594,22 @@ export function followDshSessionLive(
   });
 }
 
+export interface UploadedAttachmentReceipt {
+  name: string;
+  sizeBytes?: number;
+  receiptId?: string;
+  filePath?: string;
+  url?: string;
+  sessionId: string;
+}
+
 export interface StreamDshOptions {
   attachments?: ChatAttachment[];
   sessionIdOverride?: string;
   existingHistory?: ChatMessage[];
   onSessionResolved?: (sessionId: string) => void | Promise<void>;
+  /** Reports cloud receipt/url metadata back so sent user attachments survive reloads & syncs. */
+  onAttachmentsUploaded?: (uploads: UploadedAttachmentReceipt[]) => void;
   /** Explicit Stop action; ordinary subscription aborts must not cancel cloud work. */
   onStopReady?: (stop: () => Promise<void>) => void;
 }
@@ -2423,11 +2651,12 @@ function fileToBase64(file: File): Promise<string> {
 }
 
 async function resolveAttachmentBase64(att: ChatAttachment): Promise<string> {
-  const existing = extractBase64Payload(att);
-  if (existing) return existing;
+  // Always prefer rawFile over dataUrl so lightweight local preview thumbnails never downgrade uploads
   if (att.rawFile) {
     return fileToBase64(att.rawFile);
   }
+  const existing = extractBase64Payload(att);
+  if (existing) return existing;
   if (att.dataUrl && att.dataUrl.startsWith('blob:')) {
     const res = await fetch(att.dataUrl);
     const blob = await res.blob();
@@ -3389,7 +3618,7 @@ export function streamDshMuxReply(
     };
 
     /**
-     * 只在探活失败后启用：每 4.5s 读一次 session/state，回合结束就拉快照收尾。
+     * 只在探活失败后启用：先快速（1.2s）再缓步（2s~3s）读一次 session/state，回合结束就拉快照收尾。
      * 收到任何实时增量帧会立刻停掉（stopFallbackPolling），不做常驻轮询。
      */
     const beginFallbackPolling = (reason: string) => {
@@ -3413,10 +3642,10 @@ export function streamDshMuxReply(
         fallbackAttempts += 1;
         const prevCursor = fallbackLastCursor;
         try {
-          const state = await fetchDshSessionState(config, resolvedSessionId);
+          const state = await fetchDshSessionState(config, resolvedSessionId, 4500);
           if (settled || !fallbackActive) return;
           if (!state) {
-            if (fallbackAttempts >= 45) {
+            if (fallbackAttempts >= 60) {
               await finishFromSnapshot();
               return;
             }
@@ -3437,7 +3666,9 @@ export function streamDshMuxReply(
           fallbackInFlight = false;
         }
         if (settled || !fallbackActive) return;
-        fallbackTimer = window.setTimeout(poll, 4500);
+        const nextPollDelay =
+          fallbackAttempts <= 4 ? 1200 : fallbackAttempts <= 12 ? 2000 : 3000;
+        fallbackTimer = window.setTimeout(poll, nextPollDelay);
       };
 
       void poll();
@@ -3465,7 +3696,7 @@ export function streamDshMuxReply(
           }
           resolve(ok);
         };
-        const timer = window.setTimeout(() => settle(false), 4000);
+        const timer = window.setTimeout(() => settle(false), 1800);
         try {
           probeStreamId = mux.openStream(
             'session/observeEvent',
@@ -3486,17 +3717,41 @@ export function streamDshMuxReply(
         if (settled || !promptSubmitted) return;
         try {
           const framesBeforeProbe = reconnectLiveFrames;
-          const probed = await probeFollowLiveness();
+          // 并行探活与读状态：若断线期间回合已经结束，不必等探活超时即可立刻拉快照收尾
+          const probePromise = probeFollowLiveness();
+          const statePromise = fetchDshSessionState(config, resolvedSessionId, 4500);
+          const fastIdle = await Promise.race([
+            statePromise.then((st) => (st && !st.running ? true : null)),
+            probePromise.then(() => false),
+          ]);
           if (settled) return;
+
+          if (fastIdle === true) {
+            await finishFromSnapshot();
+            return;
+          }
+
+          const [probed, state] = await Promise.all([probePromise, statePromise]);
+          if (settled) return;
+
+          if (state && !state.running) {
+            await finishFromSnapshot();
+            return;
+          }
+
           // observeEvent 可能被旧服务端拒绝；只要 follow 还在吐帧，就不算探活失败
           const framesDuringProbe = reconnectLiveFrames > framesBeforeProbe;
           if (!probed && !framesDuringProbe) {
-            beginFallbackPolling('探活失败：会话流 4s 内没有响应');
+            beginFallbackPolling('探活失败：会话流未在 1.8s 内响应');
             return;
           }
-          // 主动补一次快照（服务端快照自带 records + 进行中回合的 assistantStream）
-          const state = await fetchDshSessionState(config, resolvedSessionId);
-          if (settled) return;
+
+          // 实时流已经正常继续吐帧时无需再多开一次历史 WS，避免抢占连接与额外延迟
+          if (framesDuringProbe) {
+            return;
+          }
+
+          // 探活通过但暂时没吐新帧：主动补一次快照对齐断线期间漏掉的增量
           const hist = await loadDshSessionHistory(config, resolvedSessionId);
           if (settled) return;
           const snapStatus = state ? (state.running ? 'busy' : 'idle') : 'unknown';
@@ -3517,7 +3772,7 @@ export function streamDshMuxReply(
         } catch {
           if (!settled) beginFallbackPolling('恢复流程异常，改用轮询补齐');
         }
-      }, 400);
+      }, 80);
     };
 
     const scheduleReconnect = (closeHint?: string) => {
@@ -3545,7 +3800,10 @@ export function streamDshMuxReply(
       }
 
       reconnectAttempts += 1;
-      const delayMs = Math.min(8000, 1200 + reconnectAttempts * 900);
+      const delayMs =
+        reconnectAttempts === 1
+          ? 300
+          : Math.min(5000, Math.round(350 * Math.pow(1.75, reconnectAttempts - 1)));
       toolStepsMap.set('relay-reconnect', {
         id: 'relay-reconnect',
         name: `连接波动，自动重连中 (${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})`,
@@ -3567,6 +3825,7 @@ export function streamDshMuxReply(
         reconnectSnapshotSeen = false;
       }
 
+      const connectTimeoutMs = isReconnect ? 7500 : 15000;
       connectTimer = window.setTimeout(() => {
         if (isReconnect) {
           scheduleReconnect('重连握手超时');
@@ -3577,7 +3836,7 @@ export function streamDshMuxReply(
             )
           );
         }
-      }, 15000);
+      }, connectTimeoutMs);
 
       let socket: DshWebSocketLike;
       try {
@@ -3800,6 +4059,19 @@ export function streamDshMuxReply(
                 throw new Error(`上传附件「${att.name}」(${att.size}) 失败：${lastUploadDiagnostic}`);
               }
             }
+          }
+
+          if (uploadedEntries.length > 0) {
+            options?.onAttachmentsUploaded?.(
+              uploadedEntries.map((entry) => ({
+                name: entry.att.name,
+                sizeBytes: entry.att.sizeBytes,
+                receiptId: entry.receiptId,
+                filePath: entry.filePath,
+                url: entry.url,
+                sessionId,
+              }))
+            );
           }
 
           const allUploaded = uploadedEntries.length === mediaAttachments.length;

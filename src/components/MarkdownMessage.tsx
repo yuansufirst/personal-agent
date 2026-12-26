@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Check, Copy, Download, Loader2 } from 'lucide-react';
 import { CloudImage } from './CloudMedia';
+import { useSmoothReveal } from '../hooks/useSmoothReveal';
 import {
   extractCloudFilePath,
   isLikelyDownloadableLink,
@@ -12,6 +13,10 @@ import {
 
 interface MarkdownMessageProps {
   content: string;
+  streaming?: boolean;
+  smoothReveal?: boolean;
+  revealFromStart?: boolean;
+  onRevealFrame?: () => void;
   serverUrl?: string;
   sessionId?: string;
   onOpenLightbox?: (img: { src: string; name: string }) => void;
@@ -166,13 +171,35 @@ function safeUrlTransform(url: string): string {
 
 export const MarkdownMessage: React.FC<MarkdownMessageProps> = React.memo(({
   content,
+  streaming = false,
+  smoothReveal = false,
+  revealFromStart = false,
+  onRevealFrame,
   serverUrl,
   sessionId,
   onOpenLightbox,
   onShowToast,
 }) => {
+  const { displayText, isRevealing } = useSmoothReveal(content, {
+    streaming,
+    smoothAppend: smoothReveal,
+    revealFromStart,
+  });
+
+  useEffect(() => {
+    if (isRevealing && onRevealFrame) {
+      onRevealFrame();
+    }
+  }, [displayText, isRevealing, onRevealFrame]);
+
+  const showRevealMotion = streaming || isRevealing;
+
   return (
-    <div className="relay-markdown leading-[1.75] text-zinc-800 dark:text-zinc-200 break-words">
+    <div
+      className={`relay-markdown leading-[1.75] text-zinc-800 dark:text-zinc-200 break-words${
+        showRevealMotion ? ' relay-markdown-revealing' : ''
+      }`}
+    >
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         urlTransform={safeUrlTransform}
@@ -271,8 +298,11 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = React.memo(({
           pre: ({ children }) => <>{children}</>,
         }}
       >
-        {content}
+        {displayText}
       </ReactMarkdown>
+      {streaming && displayText.length > 0 && (
+        <span className="relay-stream-caret" aria-hidden="true" />
+      )}
     </div>
   );
 });

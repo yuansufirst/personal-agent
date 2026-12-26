@@ -22,10 +22,14 @@ test('quotes survive multiline text and delimiter-like content without changing 
 test('malformed quote headers remain visible instead of deleting user text',()=>{
   for(const text of ['[Relay 引用]\n坏 JSON\n[/Relay 引用]\n正文','[Relay 引用]\n{}\n[/Relay 引用]\n正文'])assert.deepEqual(parseQuotedPrompt(text),{content:text});
 });
-test('reconnected user histories restore the quote card beneath injected headers',()=>{
-  const raw='[Relay App 自动状态同步 v1]\n状态\n---\n'+quotedPrompt('下一步呢？',quote);
-  const history=sanitizeChatMessages([msg('user',raw)]);
-  assert.equal(history[0].content,'下一步呢？');assert.deepEqual(history[0].quote,quote);
+test('reconnected user histories restore the quote card beneath injected headers and before tail context',()=>{
+  const legacyRaw='[Relay App 自动状态同步 v1]\n状态\n---\n'+quotedPrompt('下一步呢？',quote);
+  const legacyHistory=sanitizeChatMessages([msg('user',legacyRaw)]);
+  assert.equal(legacyHistory[0].content,'下一步呢？');assert.deepEqual(legacyHistory[0].quote,quote);
+
+  const tailRaw=quotedPrompt('下一步呢？',quote)+'\n\n[Relay App 自动状态同步]\n状态\n[/Relay App 自动状态同步]\n\n[手机实时情境]\n时间：2026-12-26 07:00\n[/手机实时情境]';
+  const tailHistory=sanitizeChatMessages([msg('user',tailRaw)]);
+  assert.equal(tailHistory[0].content,'下一步呢？');assert.deepEqual(tailHistory[0].quote,quote);
 });
 test('remote user echo merges into the local quoted bubble',()=>{
   const local={...msg('user','下一步呢？','local'),quote};

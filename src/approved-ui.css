@@ -33,8 +33,19 @@ span:has(>svg:only-child):not([class*="bg-zinc-950"]):not([class*="text-white"])
 .dark .chat-bubble-user { background:#232C38; }
 .chat-bubble-assistant { background:transparent!important; border:0!important; box-shadow:none!important; border-radius:0!important; padding:2px 0!important; max-width:100%; min-width:0; }
 .dark .chat-bubble-assistant { background:transparent!important; }
-.relay-inline-card-slot { width:100%; min-width:0; }
-.relay-reply-waiting { font-size:14px; color:var(--relay-text-muted); }
+.relay-inline-card-slot { width:100%; min-width:0; animation:relay-soft-rise 240ms cubic-bezier(.22,1,.36,1) both; }
+.relay-assistant-card-group { animation:relay-soft-rise 240ms cubic-bezier(.22,1,.36,1) both; }
+.relay-reply-waiting { display:inline-flex; align-items:center; gap:8px; font-size:14px; color:var(--relay-text-muted); padding:2px 0; animation:relay-soft-rise 180ms cubic-bezier(.22,1,.36,1) both; }
+.relay-reply-waiting-dot { width:7px; height:7px; border-radius:50%!important; background:var(--relay-text-muted); animation:relay-waiting-breathe 1.25s ease-in-out infinite; flex-shrink:0; }
+.relay-reply-waiting-text { background:linear-gradient(90deg,var(--relay-text-faint) 0%,var(--relay-text) 45%,var(--relay-text-faint) 90%); background-size:200% 100%; -webkit-background-clip:text; background-clip:text; color:transparent; animation:relay-text-shimmer 1.8s linear infinite; }
+.relay-markdown-revealing > :is(p,h1,h2,h3,ul,ol,blockquote,pre,div,hr) { animation:relay-block-fade 220ms cubic-bezier(.22,1,.36,1) both; }
+.relay-stream-caret { display:inline-block; width:7px; height:7px; margin-left:4px; vertical-align:middle; border-radius:50%!important; background:var(--relay-text-muted); opacity:.72; animation:relay-caret-pulse 1.05s ease-in-out infinite; }
+@keyframes relay-soft-rise { from{opacity:0;transform:translateY(6px)} to{opacity:1;transform:translateY(0)} }
+@keyframes relay-block-fade { from{opacity:.2;transform:translateY(3px)} to{opacity:1;transform:translateY(0)} }
+@keyframes relay-waiting-breathe { 0%,100%{transform:scale(.76);opacity:.38} 50%{transform:scale(1.12);opacity:.95} }
+@keyframes relay-text-shimmer { 0%{background-position:140% 0} 100%{background-position:-60% 0} }
+@keyframes relay-caret-pulse { 0%,100%{opacity:.28;transform:scale(.82)} 50%{opacity:.88;transform:scale(1.06)} }
+@media(prefers-reduced-motion:reduce){.relay-inline-card-slot,.relay-assistant-card-group,.relay-reply-waiting,.relay-reply-waiting-dot,.relay-reply-waiting-text,.relay-markdown-revealing > *,.relay-stream-caret{animation:none!important;color:var(--relay-text-muted);-webkit-text-fill-color:currentColor}}
 .relay-message-feedback { display:block; width:max-content; color:var(--relay-text-muted); padding-top:4px; }.relay-message-feedback svg{width:17px;height:17px}
 .chat-composer-dock { position:absolute; bottom:0; left:0; right:0; z-index:35; background:transparent; max-height:75%; overflow:auto; scrollbar-width:none; }
 .chat-composer-glass { border:0!important; border-radius:40px!important; background:rgba(255,255,255,.97); box-shadow:0 3px 18px #28364915!important; backdrop-filter:none; }

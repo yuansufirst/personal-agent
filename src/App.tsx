@@ -227,7 +227,7 @@ function sanitizeSessionsForStorage(sessions: SessionRecord[]): SessionRecord[] 
         sizeBytes: att.sizeBytes,
         mimeType: att.mimeType,
         dataUrl:
-          att.dataUrl && !att.dataUrl.startsWith('blob:') && att.dataUrl.length < 180_000
+          att.dataUrl && !att.dataUrl.startsWith('blob:') && att.dataUrl.length < 220_000
             ? att.dataUrl
             : undefined,
         url: att.url,
@@ -403,6 +403,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
     new Set(loadFromStorage<string[]>('relay_ingested_card_ids_v1', []))
   );
   const scheduledNotifKeysRef = useRef<Map<string, string>>(new Map());
+  const lastSentAppStateBySessionRef = useRef<Map<string, string>>(new Map());
   // 前台恢复时强制重排一次系统闹钟（拿到精确闹钟权限后需要重新登记才生效）
   const [alarmRescheduleTick, setAlarmRescheduleTick] = useState(0);
   const sendMessageRef = useRef<(text: string, attachments?: ChatAttachment[]) => Promise<void>>(
@@ -554,20 +555,68 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
     localStorage.setItem(STORAGE_KEYS.config, JSON.stringify(config));
   }, [config]);
 
-  useEffect(() => {
+  const sessionsPersistTimerRef = useRef<number>(0);
+  const latestPersistPayloadRef = useRef({
+    sessions,
+    activeSessionId: activeSession.id,
+    deliveryReceiptQueue,
+  });
+  latestPersistPayloadRef.current = {
+    sessions,
+    activeSessionId: activeSession.id,
+    deliveryReceiptQueue,
+  };
+
+  const flushSessionsToStorage = useCallback(() => {
+    if (sessionsPersistTimerRef.current) {
+      window.clearTimeout(sessionsPersistTimerRef.current);
+      sessionsPersistTimerRef.current = 0;
+    }
     try {
-      const storedSessions = sanitizeSessionsForStorage(sessions);
-      localStorage.setItem(
-        STORAGE_KEYS.sessions,
-        JSON.stringify(storedSessions)
-      );
-      localStorage.setItem(STORAGE_KEYS.activeSessionId, JSON.stringify(activeSession.id));
+      const {
+        sessions: currentSessions,
+        activeSessionId: currentActiveId,
+        deliveryReceiptQueue: queue,
+      } = latestPersistPayloadRef.current;
+      const storedSessions = sanitizeSessionsForStorage(currentSessions);
+      localStorage.setItem(STORAGE_KEYS.sessions, JSON.stringify(storedSessions));
+      localStorage.setItem(STORAGE_KEYS.activeSessionId, JSON.stringify(currentActiveId));
       // Acknowledge only complete replies that have actually been saved on this device.
-      deliveryReceiptQueue?.enqueue(storedSessions.flatMap((session) => session.messages));
+      queue?.enqueue(storedSessions.flatMap((session) => session.messages));
     } catch {
       // Ignore quota errors
     }
-  }, [sessions, activeSession.id, deliveryReceiptQueue]);
+  }, []);
+
+  useEffect(() => {
+    const streamingNow = isStreaming || Boolean(liveFollowingSessionId);
+    if (!streamingNow) {
+      flushSessionsToStorage();
+      return;
+    }
+    // During active token streaming, coalesce synchronous JSON.stringify + localStorage writes
+    // so main-thread rendering stays silky smooth on mobile WebView.
+    if (!sessionsPersistTimerRef.current) {
+      sessionsPersistTimerRef.current = window.setTimeout(() => {
+        sessionsPersistTimerRef.current = 0;
+        flushSessionsToStorage();
+      }, 850);
+    }
+  }, [sessions, activeSession.id, deliveryReceiptQueue, isStreaming, liveFollowingSessionId, flushSessionsToStorage]);
+
+  useEffect(() => {
+    const flushOnHide = () => {
+      if (document.visibilityState === 'hidden') flushSessionsToStorage();
+    };
+    const flushOnUnload = () => flushSessionsToStorage();
+    document.addEventListener('visibilitychange', flushOnHide);
+    window.addEventListener('pagehide', flushOnUnload);
+    return () => {
+      document.removeEventListener('visibilitychange', flushOnHide);
+      window.removeEventListener('pagehide', flushOnUnload);
+      flushSessionsToStorage();
+    };
+  }, [flushSessionsToStorage]);
 
   useEffect(() => {
     localStorage.setItem(STORAGE_KEYS.goals, JSON.stringify(goals));
@@ -1162,75 +1211,121 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
     liveFollowSidRef.current = sid;
     setLiveFollowingSessionId(sid);
     const bubbleId = `live-${Date.now()}`;
+    let pendingLiveUpdate: Parameters<Parameters<typeof followDshSessionLive>[2]>[0] | null = null;
+    let liveRafId = 0;
+    let flushedLiveFirstText = false;
+
+    const applyLiveUpdate = (update: NonNullable<typeof pendingLiveUpdate>) => {
+      if (controller.signal.aborted) return;
+      if (update.liveText === undefined || typeof update.turnId !== 'number') {
+        if (!update.done) return;
+      }
+      setSessions((prev) =>
+        prev.map((s) => {
+          if (s.id !== sid && (s.remoteSessionId || '').trim() !== sid) return s;
+          let messages = s.messages;
+          if (update.liveText !== undefined && typeof update.turnId === 'number') {
+            const byTurn = messages.findIndex(
+              (m) => m.role === 'assistant' && m.turnId === update.turnId
+            );
+            const byBubble = messages.findIndex(
+              (m) => m.role === 'assistant' && m.id === bubbleId
+            );
+            const idx = byTurn >= 0 ? byTurn : byBubble;
+            if (idx >= 0) {
+              messages = messages.map((m, i) =>
+                i === idx
+                  ? {
+                      ...m,
+                      content:
+                        update.replyReceipt || update.liveText!.length >= m.content.length
+                          ? update.liveText! : m.content,
+                      turnId: m.turnId ?? update.turnId,
+                      seq: update.replyReceipt?.messageSeq ?? m.seq,
+                      replyReceipt: update.replyReceipt ?? m.replyReceipt,
+                      streaming: !update.done,
+                    }
+                  : m
+              );
+            } else {
+              messages = [
+                ...messages,
+                {
+                  id: bubbleId,
+                  role: 'assistant',
+                  content: update.liveText!,
+                  timestamp: nowTimeString(),
+                  turnId: update.turnId,
+                  seq: update.replyReceipt?.messageSeq,
+                  replyReceipt: update.replyReceipt,
+                  streaming: !update.done,
+                },
+              ];
+            }
+          }
+          return { ...s, messages, updatedAt: nowTimeString() };
+        })
+      );
+      if (update.done) {
+        liveFollowAbortRef.current = null;
+        setLiveFollowingSessionId(null);
+        // 结束后补一次快照：拿最终文本/卡片并把 streaming 落下来
+        void syncOnResumeRef.current(true);
+      }
+    };
+
+    const flushLiveUpdate = () => {
+      if (liveRafId) {
+        window.cancelAnimationFrame(liveRafId);
+        liveRafId = 0;
+      }
+      if (!pendingLiveUpdate) return;
+      const next = pendingLiveUpdate;
+      pendingLiveUpdate = null;
+      applyLiveUpdate(next);
+    };
+
+    controller.signal.addEventListener(
+      'abort',
+      () => {
+        if (liveRafId) {
+          window.cancelAnimationFrame(liveRafId);
+          liveRafId = 0;
+        }
+        pendingLiveUpdate = null;
+      },
+      { once: true }
+    );
+
     void followDshSessionLive(
       config,
       sid,
       (update) => {
         if (controller.signal.aborted) return;
-        if (update.liveText === undefined || typeof update.turnId !== 'number') {
-          if (!update.done) return;
+        const isFirst = !flushedLiveFirstText && Boolean(update.liveText);
+        if (update.done || update.replyReceipt || isFirst) {
+          if (isFirst) flushedLiveFirstText = true;
+          pendingLiveUpdate = update;
+          flushLiveUpdate();
+          return;
         }
-        setSessions((prev) =>
-          prev.map((s) => {
-            if (s.id !== sid && (s.remoteSessionId || '').trim() !== sid) return s;
-            let messages = s.messages;
-            if (update.liveText !== undefined && typeof update.turnId === 'number') {
-              const byTurn = messages.findIndex(
-                (m) => m.role === 'assistant' && m.turnId === update.turnId
-              );
-              const byBubble = messages.findIndex(
-                (m) => m.role === 'assistant' && m.id === bubbleId
-              );
-              const idx = byTurn >= 0 ? byTurn : byBubble;
-              if (idx >= 0) {
-                messages = messages.map((m, i) =>
-                  i === idx
-                    ? {
-                        ...m,
-                        content:
-                          update.replyReceipt || update.liveText!.length >= m.content.length
-                            ? update.liveText! : m.content,
-                        turnId: m.turnId ?? update.turnId,
-                        seq: update.replyReceipt?.messageSeq ?? m.seq,
-                        replyReceipt: update.replyReceipt ?? m.replyReceipt,
-                        streaming: !update.done,
-                      }
-                    : m
-                );
-              } else {
-                messages = [
-                  ...messages,
-                  {
-                    id: bubbleId,
-                    role: 'assistant',
-                    content: update.liveText!,
-                    timestamp: nowTimeString(),
-                    turnId: update.turnId,
-                    seq: update.replyReceipt?.messageSeq,
-                    replyReceipt: update.replyReceipt,
-                    streaming: !update.done,
-                  },
-                ];
-              }
-            }
-            return { ...s, messages, updatedAt: nowTimeString() };
-          })
-        );
-        if (update.done) {
-          liveFollowAbortRef.current = null;
-          setLiveFollowingSessionId(null);
-          // 结束后补一次快照：拿最终文本/卡片并把 streaming 落下来
-          void syncOnResumeRef.current(true);
+        pendingLiveUpdate = update;
+        if (!liveRafId) {
+          liveRafId = window.requestAnimationFrame(() => {
+            liveRafId = 0;
+            flushLiveUpdate();
+          });
         }
       },
       controller.signal
     ).catch(() => {
+      flushLiveUpdate();
       if (controller.signal.aborted) return;
       liveFollowAbortRef.current = null;
       setLiveFollowingSessionId(null);
       void (async () => {
         // 连接失败时只重试一次；仍失败就退回一次快照同步，不做轮询
-        const state = liveFollowRetryRef.current < 1 ? await fetchDshSessionState(config, sid) : null;
+        const state = liveFollowRetryRef.current < 1 ? await fetchDshSessionState(config, sid, 4000) : null;
         if (state && (state.running || state.queueLength > 0)) {
           liveFollowRetryRef.current += 1;
           startLiveFollowForSession(sid);
@@ -1249,7 +1344,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
     }
     const sid = ((activeSession && activeSession.remoteSessionId) || config.sessionId || '').trim();
     if (!sid) return;
-    const state = await fetchDshSessionState(config, sid);
+    const state = await fetchDshSessionState(config, sid, 4000);
     if (state && (state.running || state.queueLength > 0)) {
       startLiveFollowForSession(sid);
       return;
@@ -1266,8 +1361,8 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
     []
   );
 
-  // 回到前台时静默补同步当前会话：锁屏/后台期间 WebSocket 可能被系统掐断，
-  // 重连只保证后续增量，回到前台补一次快照最稳。
+  // 回到前台或网络恢复时静默补同步当前会话：锁屏/后台期间 WebSocket 可能被系统掐断，
+  // 重连只保证后续增量，回到前台或重连网络时立即补一次快照/续流最稳。
   const syncOnResumeRef = useRef<(quiet?: boolean) => Promise<void>>(async () => {});
   syncOnResumeRef.current = handleSyncCurrentSession;
   const resumeSyncPendingRef = useRef(false);
@@ -1284,15 +1379,17 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
       const sid = ((activeSession && activeSession.remoteSessionId) || config.sessionId || '').trim();
       if (!sid) return;
       const now = Date.now();
-      if (now - lastRun < 3000) return;
+      if (now - lastRun < 1200) return;
       lastRun = now;
       void resumeCatchUpRef.current();
     };
     document.addEventListener('visibilitychange', run);
     window.addEventListener('focus', run);
+    window.addEventListener('online', run);
     return () => {
       document.removeEventListener('visibilitychange', run);
       window.removeEventListener('focus', run);
+      window.removeEventListener('online', run);
     };
   }, [config.mode, config.sessionId, activeSession, isStreaming]);
 
@@ -1450,29 +1547,97 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
         : config;
 
     let receivedReplyReceipt = false;
+    const stateSyncSessionKey = `${config.mode}:${currentRemoteId || currentSessionId}`;
+    let previousSentAppState: string | undefined;
+    let updatedAppStateInTurn = false;
+    let flushPendingStreamChunk = () => {};
     try {
       const userPrompt = quotedPrompt(text, quote);
       let promptToSend = userPrompt;
       if (config.mode !== 'sandbox') {
-        const autoDeviceHeader = await buildAutoContextHeader(deviceContextConfig);
-        const autoAppStateHeader =
-          deviceContextConfig.autoSyncAppState !== false
-            ? buildAppStateContextHeader({
-                goals: goalsRef.current,
-                researchItems: researchItemsRef.current,
-                reminders: remindersRef.current,
-                briefings: briefingsRef.current,
-                healthLog: healthLogRef.current,
-                healthConfig: healthConfigRef.current,
-              })
-            : '';
-        if (autoAppStateHeader || autoDeviceHeader) {
-          promptToSend = `${autoAppStateHeader}${autoDeviceHeader}${userPrompt}`;
+        const autoDeviceBlock = (await buildAutoContextHeader(deviceContextConfig)).trim();
+        let autoAppStateBlock = '';
+        if (deviceContextConfig.autoSyncAppState !== false) {
+          const snapshot = buildAppStateContextHeader({
+            goals: goalsRef.current,
+            researchItems: researchItemsRef.current,
+            reminders: remindersRef.current,
+            briefings: briefingsRef.current,
+            healthLog: healthLogRef.current,
+            healthConfig: healthConfigRef.current,
+          }).trim();
+          previousSentAppState = lastSentAppStateBySessionRef.current.get(stateSyncSessionKey);
+          if (snapshot && snapshot !== previousSentAppState) {
+            autoAppStateBlock = snapshot;
+            lastSentAppStateBySessionRef.current.set(stateSyncSessionKey, snapshot);
+            updatedAppStateInTurn = true;
+          }
+        }
+        // Keep stable user text FIRST and volatile App/device/time context at the TAIL
+        // so prefix tokens stay KV-cache friendly and unchanged snapshots are not re-sent.
+        const tailBlocks = [autoAppStateBlock, autoDeviceBlock].filter(Boolean);
+        if (tailBlocks.length > 0) {
+          promptToSend = `${userPrompt}\n\n${tailBlocks.join('\n\n')}`;
         }
       }
 
       let appliedTurnSync = false;
       let dispatchedDeviceActions = false;
+      let pendingStreamChunk: Parameters<Parameters<typeof streamAgentReply>[3]>[0] | null = null;
+      let streamRafId = 0;
+      let flushedFirstText = false;
+
+      const applyStreamChunkToUi = (chunk: NonNullable<typeof pendingStreamChunk>) => {
+        // Hide ordinary device-action permission cards in chat (they execute silently;
+        // only genuinely sensitive data triggers a confirmation dialog)
+        const visibleCards = chunk.cards
+          ? chunk.cards.filter((c) => c.type !== 'device-action')
+          : undefined;
+
+        updateSessionMessages(currentSessionId, (prev) =>
+          prev.map((m) =>
+            m.id === assistantId
+              ? {
+                  ...m,
+                  turnId: chunk.turnId ?? m.turnId,
+                  seq: chunk.replyReceipt?.messageSeq ?? m.seq,
+                  replyReceipt: chunk.replyReceipt ?? m.replyReceipt,
+                  content: chunk.text,
+                  thinking: chunk.thinking ?? m.thinking,
+                  toolSteps: chunk.toolSteps ?? m.toolSteps,
+                  elapsedMs: chunk.elapsedMs ?? m.elapsedMs,
+                  cards: visibleCards ?? m.cards,
+                  syncPayloads: chunk.done ? chunk.syncPayloads : chunk.syncPayloads ?? m.syncPayloads,
+                  attachments: chunk.attachments ?? m.attachments,
+                  streaming: !chunk.done,
+                }
+              : m
+          )
+        );
+      };
+
+      flushPendingStreamChunk = () => {
+        if (streamRafId) {
+          window.cancelAnimationFrame(streamRafId);
+          streamRafId = 0;
+        }
+        if (!pendingStreamChunk) return;
+        const latest = pendingStreamChunk;
+        pendingStreamChunk = null;
+        applyStreamChunkToUi(latest);
+      };
+
+      controller.signal.addEventListener(
+        'abort',
+        () => {
+          if (streamRafId) {
+            window.cancelAnimationFrame(streamRafId);
+            streamRafId = 0;
+          }
+          pendingStreamChunk = null;
+        },
+        { once: true }
+      );
 
       controller.signal.throwIfAborted();
       await streamAgentReply(
@@ -1482,32 +1647,25 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
         (chunk) => {
           if (controller.signal.aborted) return;
           if (chunk.replyReceipt) receivedReplyReceipt = true;
-          // Hide ordinary device-action permission cards in chat (they execute silently;
-          // only genuinely sensitive data triggers a confirmation dialog)
-          const visibleCards = chunk.cards
-            ? chunk.cards.filter((c) => c.type !== 'device-action')
-            : undefined;
 
-          updateSessionMessages(currentSessionId, (prev) =>
-            prev.map((m) =>
-              m.id === assistantId
-                ? {
-                    ...m,
-                    turnId: chunk.turnId ?? m.turnId,
-                    seq: chunk.replyReceipt?.messageSeq ?? m.seq,
-                    replyReceipt: chunk.replyReceipt ?? m.replyReceipt,
-                    content: chunk.text,
-                    thinking: chunk.thinking ?? m.thinking,
-                    toolSteps: chunk.toolSteps ?? m.toolSteps,
-                    elapsedMs: chunk.elapsedMs ?? m.elapsedMs,
-                    cards: visibleCards ?? m.cards,
-                    syncPayloads: chunk.done ? chunk.syncPayloads : chunk.syncPayloads ?? m.syncPayloads,
-                    attachments: chunk.attachments ?? m.attachments,
-                    streaming: !chunk.done,
-                  }
-                : m
-            )
-          );
+          const isFirstText = !flushedFirstText && Boolean(chunk.text);
+          const mustFlushNow =
+            chunk.done ||
+            isFirstText ||
+            Boolean(chunk.replyReceipt) ||
+            Boolean(chunk.cards?.length) ||
+            Boolean(chunk.attachments?.length);
+
+          pendingStreamChunk = chunk;
+          if (mustFlushNow) {
+            if (isFirstText) flushedFirstText = true;
+            flushPendingStreamChunk();
+          } else if (!streamRafId) {
+            streamRafId = window.requestAnimationFrame(() => {
+              streamRafId = 0;
+              if (!controller.signal.aborted) flushPendingStreamChunk();
+            });
+          }
 
           // Silently run non-sensitive phone actions once the assistant reply finishes
           if (chunk.done && !dispatchedDeviceActions && chunk.cards?.length) {
@@ -1582,8 +1740,42 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
           attachments,
           sessionIdOverride: currentRemoteId || '',
           onStopReady: (stop) => { turnControl.stop = stop; },
+          onAttachmentsUploaded: (uploads) => {
+            if (!uploads.length) return;
+            updateSessionMessages(currentSessionId, (prev) =>
+              prev.map((m) => {
+                if (m.id !== userMsg.id || !m.attachments?.length) return m;
+                const used = new Set<number>();
+                return {
+                  ...m,
+                  attachments: m.attachments.map((att) => {
+                    const idx = uploads.findIndex(
+                      (u, i) =>
+                        !used.has(i) &&
+                        u.name === att.name &&
+                        (u.sizeBytes === undefined || att.sizeBytes === undefined || u.sizeBytes === att.sizeBytes)
+                    );
+                    if (idx < 0) return att;
+                    used.add(idx);
+                    const up = uploads[idx];
+                    return {
+                      ...att,
+                      receiptId: up.receiptId ?? att.receiptId,
+                      filePath: up.filePath ?? att.filePath,
+                      url: up.url ?? att.url,
+                      sessionId: up.sessionId || att.sessionId,
+                    };
+                  }),
+                };
+              })
+            );
+          },
           onSessionResolved: async (resolvedRemoteId) => {
             resolvedRemoteSessionId = resolvedRemoteId;
+            const sentSnapshot = lastSentAppStateBySessionRef.current.get(stateSyncSessionKey);
+            if (sentSnapshot) {
+              lastSentAppStateBySessionRef.current.set(`${config.mode}:${resolvedRemoteId}`, sentSnapshot);
+            }
             questionClientRef.current?.setSession(resolvedRemoteId);
             await questionClientRef.current?.ready();
             setSessions((prev) =>
@@ -1600,6 +1792,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
           },
         }
       );
+      flushPendingStreamChunk();
       if (config.mode === 'dsh-bridge' && resolvedRemoteSessionId && !receivedReplyReceipt && !controller.signal.aborted) {
         // An idle/closed live channel can render the final text before the durable
         // turn/end arrives. Read its proof once; never acknowledge a guessed ending.
@@ -1609,6 +1802,14 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
         }).catch(() => undefined);
       }
     } catch (err) {
+      flushPendingStreamChunk();
+      if (updatedAppStateInTurn && !receivedReplyReceipt) {
+        if (previousSentAppState === undefined) {
+          lastSentAppStateBySessionRef.current.delete(stateSyncSessionKey);
+        } else {
+          lastSentAppStateBySessionRef.current.set(stateSyncSessionKey, previousSentAppState);
+        }
+      }
       if ((err as Error).name !== 'AbortError') {
         updateSessionMessages(currentSessionId, (prev) =>
           prev.map((m) =>

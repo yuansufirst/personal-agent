@@ -121,3 +121,118 @@ test('merge early returns also clean cached or incoming schedule prompts', () =>
   assert.deepEqual(mergeHistoryLists([], [task, manual]), [manual]);
   assert.deepEqual(mergeHistoryLists([manual], [task], true), [manual]);
 });
+
+test('follow records preserve user-submitted images (including image-only turns) and assistant media', () => {
+  const snapshot = {
+    records: [
+      {
+        event: {
+          type: 'agent/inbox/spliced',
+          time: 10,
+          data: {
+            target: 'next-turn',
+            inserted: [
+              {
+                content: [],
+                submittedAttachments: [
+                  {
+                    type: 'file',
+                    filename: 'photo.jpg',
+                    mimeType: 'image/jpeg',
+                    receiptId: 'rcpt-img-1',
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      { event: { type: 'turn/start', time: 11, data: { turn: 2 } } },
+      {
+        event: {
+          type: 'assistant/message',
+          time: 12,
+          data: {
+            turn: 2,
+            message: {
+              role: 'assistant',
+              content: [
+                { type: 'text', text: '这是处理后的图片' },
+                { type: 'image', filename: 'out.png', mimeType: 'image/png', url: '/api/relay/files/out1' },
+              ],
+            },
+          },
+        },
+      },
+      { event: { type: 'turn/end', time: 13, data: { turn: 2 } } },
+    ],
+  };
+
+  const extracted = extractMessagesFromFollowRecords(snapshot, 'https://relay.example', 'sess-1');
+  assert.equal(extracted.length, 2);
+  assert.equal(extracted[0].role, 'user');
+  assert.equal(extracted[0].content, '');
+  assert.equal(extracted[0].attachments?.length, 1);
+  assert.equal(extracted[0].attachments?.[0].receiptId, 'rcpt-img-1');
+  assert.equal(extracted[0].attachments?.[0].direction, 'upload');
+  assert.equal(extracted[1].role, 'assistant');
+  assert.equal(extracted[1].attachments?.length, 1);
+  assert.equal(extracted[1].attachments?.[0].url, 'https://relay.example/api/relay/files/out1');
+});
+
+test('refreshing conversation preserves local user images when remote snapshot omits attachments or omits image-only user turns', () => {
+  const thumb = 'data:image/jpeg;base64,/9j/4AAQSkZJRg==';
+  const localWithTextAndImg: ChatMessage = {
+    ...message('u1', 'user', '帮我看这张图'),
+    attachments: [{ name: 'pic1.jpg', size: '1.2 MB', mimeType: 'image/jpeg', dataUrl: thumb, direction: 'upload' }],
+  };
+  const reply1: ChatMessage = { ...message('a1', 'assistant', '看到了第一张图'), turnId: 1 };
+  const localImgOnly: ChatMessage = {
+    ...message('u2', 'user', ''),
+    attachments: [{ name: 'pic2.jpg', size: '900 KB', mimeType: 'image/jpeg', dataUrl: thumb, receiptId: 'r2', direction: 'upload' }],
+  };
+  const reply2: ChatMessage = { ...message('a2', 'assistant', '看到了第二张图'), turnId: 2 };
+
+  // Remote snapshot omits attachments on u1 AND omits the image-only u2 entry entirely
+  const remoteSnapshot: ChatMessage[] = [
+    message('remote-u1', 'user', '帮我看这张图'),
+    { ...message('remote-a1', 'assistant', '看到了第一张图'), turnId: 1 },
+    { ...message('remote-a2', 'assistant', '看到了第二张图'), turnId: 2 },
+  ];
+
+  const merged = mergeHistoryLists(
+    [localWithTextAndImg, reply1, localImgOnly, reply2],
+    remoteSnapshot,
+    true
+  );
+
+  assert.equal(merged.length, 4);
+  assert.equal(merged[0].content, '帮我看这张图');
+  assert.equal(merged[0].attachments?.length, 1);
+  assert.equal(merged[0].attachments?.[0].dataUrl, thumb);
+  assert.equal(merged[1].turnId, 1);
+  assert.equal(merged[2].role, 'user');
+  assert.equal(merged[2].attachments?.[0].name, 'pic2.jpg');
+  assert.equal(merged[2].attachments?.[0].receiptId, 'r2');
+  assert.equal(merged[3].turnId, 2);
+});
+
+test('merging remote attachment metadata preserves local preview dataUrl alongside cloud receiptId', () => {
+  const thumb = 'data:image/jpeg;base64,/9j/4AAQSkZJRg==';
+  const local: ChatMessage = {
+    ...message('u1', 'user', '发图测试'),
+    attachments: [{ name: 'shot.jpg', size: '512 KB', mimeType: 'image/jpeg', dataUrl: thumb, direction: 'upload' }],
+  };
+  const remote: ChatMessage = {
+    ...message('r1', 'user', '发图测试'),
+    attachments: [{ name: 'shot.jpg', size: '云端附件', mimeType: 'image/jpeg', receiptId: 'rcpt-9', sessionId: 's1', direction: 'upload' }],
+  };
+
+  const merged = mergeHistoryLists([local], [remote], true);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].attachments?.length, 1);
+  assert.equal(merged[0].attachments?.[0].dataUrl, thumb);
+  assert.equal(merged[0].attachments?.[0].receiptId, 'rcpt-9');
+  assert.equal(merged[0].attachments?.[0].size, '512 KB');
+});
+

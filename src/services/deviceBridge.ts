@@ -911,28 +911,14 @@ export function detectSensitiveContent(text: string): {
 }
 
 /**
- * Builds a compact, privacy-conscious phone context block for the cloud DSH Agent.
+ * Builds a compact, privacy-conscious phone context block appended at the tail of outgoing
+ * user messages (stable fields first, volatile time/battery last to preserve KV prefix caches).
  * Only fetches capabilities explicitly enabled (and already granted) without nagging.
  */
 export async function buildAutoContextHeader(
   ctxConfig: DeviceContextConfig
 ): Promise<string> {
   const sections: string[] = [];
-
-  if (ctxConfig.autoAttachTime) {
-    try {
-      const status = await getDeviceStatusSnapshot();
-      const battery =
-        status.batteryPercent >= 0
-          ? `，电量 ${status.batteryPercent}%${status.charging ? '（充电中）' : ''}`
-          : '';
-      sections.push(
-        `时间：${status.readableTime}（${status.timeZone}）${battery}，网络：${status.networkType}`
-      );
-    } catch {
-      // ignore
-    }
-  }
 
   if (hasNativeDeviceBridge()) {
     let perms: DevicePermissionStatus | null = null;
@@ -942,12 +928,16 @@ export async function buildAutoContextHeader(
       perms = null;
     }
 
-    if (ctxConfig.autoAttachClipboard) {
+    if (ctxConfig.autoAttachFolder !== false && perms?.files) {
       try {
-        const clip = (await readDeviceClipboard()).trim();
-        if (clip) {
-          sections.push(`剪贴板：${clip.slice(0, 320)}`);
-        }
+        const { folderLabel, files } = await listDeviceFolderFiles(12);
+        const visibleFiles = files.filter((f) => !f.isDirectory).slice(0, 10);
+        const names = visibleFiles.map((f) => f.name).join('、');
+        sections.push(
+          names
+            ? `手机指定文件夹（${folderLabel || '已授权目录'}，可直接静默读写，最近文件）：${names}`
+            : `手机指定文件夹（${folderLabel || '已授权目录'}，可直接静默读写，当前为空）`
+        );
       } catch {
         // ignore
       }
@@ -983,6 +973,17 @@ export async function buildAutoContextHeader(
       }
     }
 
+    if (ctxConfig.autoAttachClipboard) {
+      try {
+        const clip = (await readDeviceClipboard()).trim();
+        if (clip) {
+          sections.push(`剪贴板：${clip.slice(0, 320)}`);
+        }
+      } catch {
+        // ignore
+      }
+    }
+
     if (ctxConfig.autoAttachNotifications && perms?.notifications) {
       try {
         const response = await getDeviceNotifications(20);
@@ -1001,24 +1002,26 @@ export async function buildAutoContextHeader(
         // ignore
       }
     }
-    if (ctxConfig.autoAttachFolder !== false && perms?.files) {
-      try {
-        const { folderLabel, files } = await listDeviceFolderFiles(12);
-        const visibleFiles = files.filter((f) => !f.isDirectory).slice(0, 10);
-        const names = visibleFiles.map((f) => f.name).join('、');
-        sections.push(
-          names
-            ? `手机指定文件夹（${folderLabel || '已授权目录'}，可直接静默读写，最近文件）：${names}`
-            : `手机指定文件夹（${folderLabel || '已授权目录'}，可直接静默读写，当前为空）`
-        );
-      } catch {
-        // ignore
-      }
+  }
+
+  // Keep frequently changing time/battery/network at the very end of the block
+  if (ctxConfig.autoAttachTime) {
+    try {
+      const status = await getDeviceStatusSnapshot();
+      const battery =
+        status.batteryPercent >= 0
+          ? `，电量 ${status.batteryPercent}%${status.charging ? '（充电中）' : ''}`
+          : '';
+      sections.push(
+        `时间：${status.readableTime}（${status.timeZone}）${battery}，网络：${status.networkType}`
+      );
+    } catch {
+      // ignore
     }
   }
 
   if (sections.length === 0) return '';
-  return `[手机实时情境]\n${sections.join('\n')}\n[/手机实时情境]\n\n`;
+  return `[手机实时情境]\n${sections.join('\n')}\n[/手机实时情境]`;
 }
 
 /**
@@ -1438,4 +1441,4 @@ export const AGENT_DEVICE_PROTOCOL_PROMPT = `你现在通过 Relay Android 客�
 8. 读取手机指定文件夹中的某个文件（静默读取并自动回传；文本直接回传正文，图片/PDF 自动作为附件发回给你）：{"action":"read_file","title":"读取指定文件夹文件","summary":"读取 notes.md","params":{"filename":"notes.md"}}
 9. 自动读取其他手机数据并回传：action 可选 "read_clipboard" | "read_calendar" | "read_notifications" | "read_sms" | "get_location"（read_sms 可选 params.keyword 过滤关键词；如涉及支付/密码/验证码请标记 "sensitive":true）。
 
-同时，当我的消息开头附带 [手机实时情境] 块时，请直接结合其中的本地时间、指定文件夹文件列表、日程、位置、通知或剪贴板内容来回答。`;
+同时，当我的消息末尾附带 [手机实时情境] 块时，请直接结合其中的指定文件夹文件列表、日程、位置、剪贴板、通知或本地时间来回答。`;

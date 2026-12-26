@@ -19,7 +19,12 @@ class MemoryStorage {
 }
 
 test('research state and write instructions reach the cloud context', () => {
-  const text = buildAppStateContextHeader({ ...initial(), healthConfig: { sleepGoalHours: 8, bedtimeTarget: '23:00', wakeTarget: '07:00', stepsGoal: 8000, waterGoalCups: 8, exerciseGoalMinutes: 30, autoRemindBedtime: true } });
+  const input = { ...initial(), healthConfig: { sleepGoalHours: 8, bedtimeTarget: '23:00', wakeTarget: '07:00', stepsGoal: 8000, waterGoalCups: 8, exerciseGoalMinutes: 30, autoRemindBedtime: true } };
+  const text = buildAppStateContextHeader(input);
+  const textAgain = buildAppStateContextHeader(input);
+  assert.equal(text, textAgain);
+  assert.ok(text.startsWith('[Relay App 自动状态同步]\n'));
+  assert.ok(text.endsWith('[/Relay App 自动状态同步]'));
   for (const expected of ['idea-1', '热处理工艺', '原有假设', 'addResearch', 'updateResearch', 'deleteResearchIds']) assert.ok(text.includes(expected));
 });
 
