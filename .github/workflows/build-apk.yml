@@ -60,6 +60,8 @@ jobs:
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
             echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/ci-signing.keystore
             echo "ANDROID_KEYSTORE_PATH=ci-signing.keystore" >> "$GITHUB_ENV"
+          elif [ -f android/app/debug-keystore.b64 ]; then
+            base64 --decode android/app/debug-keystore.b64 > android/app/debug.keystore
           fi
 
       - name: Build installable Android APK

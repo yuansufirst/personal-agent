@@ -26,7 +26,12 @@ android {
                 keyAlias System.getenv("ANDROID_KEY_ALIAS") ?: "androiddebugkey"
                 keyPassword System.getenv("ANDROID_KEY_PASSWORD") ?: (System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: "android")
             } else {
-                storeFile file("debug.keystore")
+                def defaultKeystore = file("debug.keystore")
+                def encodedKeystore = file("debug-keystore.b64")
+                if (!defaultKeystore.exists() && encodedKeystore.exists()) {
+                    defaultKeystore.bytes = java.util.Base64.getMimeDecoder().decode(encodedKeystore.getText("UTF-8"))
+                }
+                storeFile defaultKeystore
                 storePassword "android"
                 keyAlias "androiddebugkey"
                 keyPassword "android"
