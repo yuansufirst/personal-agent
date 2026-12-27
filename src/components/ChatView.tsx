@@ -701,6 +701,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const voiceBaseInputRef = useRef<string>('');
   const voiceDiscardRef = useRef<boolean>(false);
   const voiceAutoSendRef = useRef<boolean>(false);
+  const voicePreviewRef = useRef<HTMLDivElement | null>(null);
   const latestInputRef = useRef<string>('');
 
   useEffect(() => {
@@ -775,6 +776,55 @@ export const ChatView: React.FC<ChatViewProps> = ({
     },
     []
   );
+
+  // Smooth FLIP glide for mobile keyboard open/close on web & older WebViews where viewport
+  // height jumps in a single frame instead of interpolating per-frame.
+  useEffect(() => {
+    const dock = composerDockRef.current;
+    if (!dock || typeof window === 'undefined') return;
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+
+    let lastBottom = dock.getBoundingClientRect().bottom;
+    let activeAnim: Animation | null = null;
+
+    const handleViewportShift = () => {
+      const currentDock = composerDockRef.current;
+      if (!currentDock) return;
+      const nextBottom = currentDock.getBoundingClientRect().bottom;
+      const deltaY = lastBottom - nextBottom;
+      lastBottom = nextBottom;
+
+      // Only trigger FLIP on sudden keyboard jumps (>36px in one tick); per-frame native
+      // WindowInsetsAnimationCompat updates move smoothly in small steps and won't double-animate.
+      if (Math.abs(deltaY) > 36 && Math.abs(deltaY) < window.innerHeight * 0.75) {
+        activeAnim?.cancel();
+        if (typeof currentDock.animate === 'function') {
+          activeAnim = currentDock.animate(
+            [
+              { transform: `translate3d(0, ${deltaY}px, 0)` },
+              { transform: 'translate3d(0, 0, 0)' },
+            ],
+            {
+              duration: 280,
+              easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+            }
+          );
+        }
+        if (deltaY > 0 && isNearBottomRef.current) {
+          scheduleScrollToBottom(true);
+        }
+      }
+    };
+
+    const vv = window.visualViewport;
+    window.addEventListener('resize', handleViewportShift, { passive: true });
+    vv?.addEventListener('resize', handleViewportShift, { passive: true });
+    return () => {
+      activeAnim?.cancel();
+      window.removeEventListener('resize', handleViewportShift);
+      vv?.removeEventListener('resize', handleViewportShift);
+    };
+  }, [scheduleScrollToBottom]);
 
   // Track which message IDs belonged to initial/switched session history so only newly arriving
   // or freshly recovered replies animate from start while history renders instantaneously.
@@ -1028,7 +1078,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
           if (run !== voiceRunRef.current || voiceDiscardRef.current) return;
           const prefix = draftBeforeRecording;
           const combined = prefix ? `${prefix} ${transcript}` : transcript;
+          latestInputRef.current = combined;
           setInput(combined);
+          if (voicePreviewRef.current) {
+            voicePreviewRef.current.scrollTop = voicePreviewRef.current.scrollHeight;
+          }
           if (isFinal) {
             speechSessionRef.current = null;
             if (voiceAutoSendRef.current && combined.trim()) {
@@ -1226,16 +1280,39 @@ export const ChatView: React.FC<ChatViewProps> = ({
           </AnimatePresence>
 
           {pendingQuote && <div className="relay-composer-quote"><div><strong>引用 {pendingQuote.author}</strong><span>{pendingQuote.content}</span></div><button type="button" aria-label="取消引用" onClick={()=>setPendingQuote(null)}><X/></button></div>}
-          {/* Live Voice Interim Transcript Chip */}
+          {/* Live Streaming Voice Transcript Preview */}
           <AnimatePresence>
-            {isVoiceMode && input.trim() && (
+            {isVoiceMode && (
               <motion.div
-                initial={{ opacity: 0, y: 6 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: 6 }}
-                className="mb-2 rounded-2xl border border-black/[0.07] bg-white px-3.5 py-2 text-xs leading-relaxed text-[var(--relay-text)] shadow-sm dark:border-white/10 dark:bg-zinc-900"
+                initial={{ opacity: 0, y: 8, scale: 0.98 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 6, scale: 0.98 }}
+                transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                className="relay-voice-preview mb-2.5"
+                aria-live="polite"
               >
-                {input}
+                <div className="flex items-center gap-2 text-[12px] font-medium text-[var(--relay-text-muted)]">
+                  {transcribing ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#0E8AA6] dark:text-[#38BDF8]" />
+                      <span>整理收尾中…</span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="relay-voice-live-dot" aria-hidden="true" />
+                      <span>{input.trim() ? '实时转写中' : '正在聆听，边说边转文字…'}</span>
+                    </>
+                  )}
+                </div>
+                {input.trim() && (
+                  <div
+                    ref={voicePreviewRef}
+                    className="mt-1.5 max-h-36 overflow-y-auto text-[15px] leading-relaxed whitespace-pre-wrap break-words text-[var(--relay-text)]"
+                  >
+                    <span>{input}</span>
+                    {listening && <span className="relay-voice-live-caret" aria-hidden="true" />}
+                  </div>
+                )}
               </motion.div>
             )}
           </AnimatePresence>
@@ -1591,12 +1668,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 <Loader2 className="h-4 w-4 shrink-0 animate-spin text-zinc-500 dark:text-zinc-400" />
               )}
 
-              {/* Sky-Blue Up-Arrow Voice Send Button */}
+              {/* Cyan-Blue Up-Arrow Voice Send Button */}
               <button
                 type="button"
                 onClick={handleConfirmSendVoice}
                 aria-label="完成并发送语音"
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-sky-200/90 text-sky-700 transition-all hover:bg-sky-300/90 active:scale-95 dark:bg-sky-500/25 dark:text-sky-300 dark:hover:bg-sky-500/35"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#CFEBF4] text-[#0B5A70] transition-all hover:bg-[#BBE3F0] active:scale-95 dark:bg-[#173B4B] dark:text-[#7CD6EC] dark:hover:bg-[#1F4C60]"
               >
                 <ArrowUp weight="bold" className="h-[18px] w-[18px]" />
               </button>

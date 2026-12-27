@@ -18,18 +18,18 @@
     --font-sans: 'Plus Jakarta Sans', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
 
-    /* Muse-inspired Crisp White Light Palette (Default) */
-    --relay-bg: #F6F7F9;
+    /* Clean Neutral-Warm Light Palette (crisp white cards, ultra-subtle warmth, softer ink) */
+    --relay-bg: #FBFAFA;
     --relay-sidebar: #FFFFFF;
     --relay-tile: #FFFFFF;
-    --relay-tile-hover: #FAFAFB;
-    --relay-tile-border: rgba(15, 23, 42, 0.08);
-    --relay-tile-border-strong: rgba(15, 23, 42, 0.13);
-    --relay-text: #111827;
-    --relay-text-muted: #525866;
-    --relay-text-faint: #8A909E;
-    --relay-track: rgba(15, 23, 42, 0.08);
-    --relay-surface-subtle: #F2F4F7;
+    --relay-tile-hover: #FAF9F9;
+    --relay-tile-border: rgba(64, 58, 59, 0.08);
+    --relay-tile-border-strong: rgba(64, 58, 59, 0.14);
+    --relay-text: #353233;
+    --relay-text-muted: #6E6869;
+    --relay-text-faint: #9C9697;
+    --relay-track: rgba(64, 58, 59, 0.09);
+    --relay-surface-subtle: #F7F6F6;
 
     /* Clean Quiet Accents */
     --accent-primary: #1B6EF3;
@@ -51,16 +51,16 @@
     --tint-rose: #DB2777;
 
     /* Soft Multi-Layered Muse Elevation Shadows */
-    --muse-shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
+    --muse-shadow-xs: 0 1px 2px rgba(48, 44, 45, 0.04);
     --muse-shadow-sm:
-      0 1px 3px rgba(15, 23, 42, 0.04),
-      0 4px 12px -2px rgba(15, 23, 42, 0.05);
+      0 1px 3px rgba(48, 44, 45, 0.04),
+      0 4px 12px -2px rgba(48, 44, 45, 0.05);
     --muse-shadow-md:
-      0 2px 6px -1px rgba(15, 23, 42, 0.05),
-      0 10px 26px -8px rgba(15, 23, 42, 0.08);
+      0 2px 6px -1px rgba(48, 44, 45, 0.05),
+      0 10px 26px -8px rgba(48, 44, 45, 0.08);
     --muse-shadow-float:
-      0 4px 12px -2px rgba(15, 23, 42, 0.06),
-      0 14px 36px -8px rgba(15, 23, 42, 0.11);
+      0 4px 12px -2px rgba(48, 44, 45, 0.06),
+      0 14px 36px -8px rgba(48, 44, 45, 0.11);
 
     /* Layout Geometry */
     --relay-radius: 15px;
@@ -70,17 +70,17 @@
   }
 
   .dark {
-    --relay-bg: #0E1014;
-    --relay-sidebar: #14171D;
-    --relay-tile: #161A22;
-    --relay-tile-hover: #1C212B;
-    --relay-tile-border: rgba(255, 255, 255, 0.09);
-    --relay-tile-border-strong: rgba(255, 255, 255, 0.15);
-    --relay-text: #F1F3F7;
-    --relay-text-muted: #9BA3B4;
-    --relay-text-faint: #677083;
-    --relay-track: rgba(255, 255, 255, 0.1);
-    --relay-surface-subtle: #1D222C;
+    --relay-bg: #171616;
+    --relay-sidebar: #1D1C1C;
+    --relay-tile: #242223;
+    --relay-tile-hover: #2C2A2B;
+    --relay-tile-border: rgba(255, 248, 249, 0.09);
+    --relay-tile-border-strong: rgba(255, 248, 249, 0.15);
+    --relay-text: #F2F0F1;
+    --relay-text-muted: #ACA6A7;
+    --relay-text-faint: #7A7475;
+    --relay-track: rgba(255, 248, 249, 0.11);
+    --relay-surface-subtle: #2A2829;
 
     --accent-primary: #4D8EFF;
     --accent-indigo: #60A5FA;
@@ -105,15 +105,20 @@
   html {
     font-family: var(--font-sans);
     -webkit-tap-highlight-color: transparent;
-    -webkit-font-smoothing: antialiased;
-    -moz-osx-font-smoothing: grayscale;
+    -webkit-font-smoothing: auto;
+    text-rendering: optimizeLegibility;
   }
 
   body {
     font-size: 19.2px;
+    font-weight: 500;
     background-color: var(--relay-bg);
     color: var(--relay-text);
     overscroll-behavior-y: none;
+  }
+
+  strong, b {
+    font-weight: 700;
   }
 }
 
@@ -146,11 +151,11 @@ button, input, textarea, select, [class*="rounded"],
   z-index: 30;
   padding: calc(env(safe-area-inset-top, 0px) + 12px) 16px 30px;
   pointer-events: none;
-  background: linear-gradient(to bottom, #fff 0%, rgba(255,255,255,.98) 60%, rgba(255,255,255,0) 100%);
+  background: linear-gradient(to bottom, #FBFAFA 0%, rgba(251,250,250,.96) 60%, rgba(251,250,250,0) 100%);
 }
 .chat-floating-header > div { pointer-events: auto; }
 .dark .chat-floating-header {
-  background: linear-gradient(to bottom, #0e1014 0%, rgba(14,16,20,.98) 60%, rgba(14,16,20,0) 100%);
+  background: linear-gradient(to bottom, #171616 0%, rgba(23,22,22,.96) 60%, rgba(23,22,22,0) 100%);
 }
 .chat-message-stream {
   padding-top: calc(env(safe-area-inset-top, 0px) + 128px);
@@ -202,7 +207,7 @@ button, input, textarea, select, [class*="rounded"],
 }
 
 .dark .muse-pill {
-  background-color: rgba(24, 28, 36, 0.94);
+  background-color: rgba(32, 30, 31, 0.94);
 }
 
 /* Clean Flat Tile (Replaces gradient/glow board-tile cleanly across all views) */
@@ -265,14 +270,16 @@ button, input, textarea, select, [class*="rounded"],
 
 /* Main Chat Clean Muse Bubbles */
 .chat-bubble-user {
-  background-color: #FFFFFF;
-  border: 1px solid rgba(15, 23, 42, 0.08);
+  background-color: #CFEBF4;
+  color: #0B2F3C;
+  border: 1px solid rgba(14, 138, 166, 0.16);
   box-shadow: var(--muse-shadow-sm);
 }
 
 .dark .chat-bubble-user {
-  background-color: #1E2430;
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  background-color: #173B4B;
+  color: #E6F6FA;
+  border: 1px solid rgba(77, 182, 208, 0.2);
 }
 
 .chat-bubble-assistant {
@@ -288,15 +295,15 @@ button, input, textarea, select, [class*="rounded"],
 
 .chat-composer-glass {
   background-color: rgba(255, 255, 255, 0.98);
-  border: 1px solid rgba(15, 23, 42, 0.09);
+  border: 1px solid rgba(64, 58, 59, 0.09);
   box-shadow: var(--muse-shadow-float);
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
 }
 
 .dark .chat-composer-glass {
-  background-color: rgba(24, 28, 36, 0.96);
-  border: 1px solid rgba(255, 255, 255, 0.11);
+  background-color: rgba(35, 33, 34, 0.96);
+  border: 1px solid rgba(255, 248, 249, 0.11);
 }
 
 /* Modal & Sheet Surface */

@@ -16,10 +16,13 @@ import android.view.Window;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsAnimationCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 
 import com.getcapacitor.BridgeActivity;
+
+import java.util.List;
 
 public class MainActivity extends BridgeActivity {
     @Override
@@ -94,7 +97,7 @@ public class MainActivity extends BridgeActivity {
 
             WindowCompat.setDecorFitsSystemWindows(window, false);
 
-            int initialBg = Color.parseColor("#F6F7F9");
+            int initialBg = Color.parseColor("#FBFAFA");
             if (Build.VERSION.SDK_INT < 35) {
                 window.setStatusBarColor(initialBg);
                 window.setNavigationBarColor(initialBg);
@@ -113,19 +116,66 @@ public class MainActivity extends BridgeActivity {
             View contentView = findViewById(android.R.id.content);
             if (contentView != null) {
                 contentView.setBackgroundColor(initialBg);
+                final boolean[] imeAnimating = { false };
+
                 ViewCompat.setOnApplyWindowInsetsListener(contentView, (view, windowInsets) -> {
                     try {
                         Insets bars = windowInsets.getInsets(
                             WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
                         );
                         Insets ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime());
-                        int bottomPadding = Math.max(bars.bottom, ime.bottom);
-                        view.setPadding(bars.left, bars.top, bars.right, bottomPadding);
+                        // While the system IME slide animation is running, let onProgress drive
+                        // bottom padding frame-by-frame so the input glides smoothly instead of jumping.
+                        if (!imeAnimating[0]) {
+                            int bottomPadding = Math.max(bars.bottom, ime.bottom);
+                            view.setPadding(bars.left, bars.top, bars.right, bottomPadding);
+                        }
                     } catch (Throwable ignored) {
                         // Never crash on OEM-specific inset structures
                     }
                     return WindowInsetsCompat.CONSUMED;
                 });
+
+                ViewCompat.setWindowInsetsAnimationCallback(
+                    contentView,
+                    new WindowInsetsAnimationCompat.Callback(
+                        WindowInsetsAnimationCompat.Callback.DISPATCH_MODE_STOP
+                    ) {
+                        @Override
+                        public void onPrepare(WindowInsetsAnimationCompat animation) {
+                            if ((animation.getTypeMask() & WindowInsetsCompat.Type.ime()) != 0) {
+                                imeAnimating[0] = true;
+                            }
+                        }
+
+                        @Override
+                        public WindowInsetsCompat onProgress(
+                            WindowInsetsCompat insets,
+                            List<WindowInsetsAnimationCompat> runningAnimations
+                        ) {
+                            try {
+                                Insets bars = insets.getInsets(
+                                    WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
+                                );
+                                Insets ime = insets.getInsets(WindowInsetsCompat.Type.ime());
+                                int bottomPadding = Math.max(bars.bottom, ime.bottom);
+                                contentView.setPadding(bars.left, bars.top, bars.right, bottomPadding);
+                            } catch (Throwable ignored) {
+                                // ignore
+                            }
+                            return insets;
+                        }
+
+                        @Override
+                        public void onEnd(WindowInsetsAnimationCompat animation) {
+                            if ((animation.getTypeMask() & WindowInsetsCompat.Type.ime()) != 0) {
+                                imeAnimating[0] = false;
+                                ViewCompat.requestApplyInsets(contentView);
+                            }
+                        }
+                    }
+                );
+
                 ViewCompat.requestApplyInsets(contentView);
             }
         } catch (Throwable ignored) {

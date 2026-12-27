@@ -23,18 +23,31 @@ export interface RecordAutoStopEvent {
   durationMs?: number;
 }
 
+export interface RecordChunkEvent {
+  audio: string;
+  sampleRate?: number;
+  durationMs?: number;
+}
+
 export interface RecordedAudioEvent {
   audio: string;
+  tailAudio?: string;
   format?: string;
   sampleRate?: number;
   durationMs: number;
+  streamed?: boolean;
 }
 
 export interface NativeSpeechPlugin {
   start(options?: { language?: string }): Promise<{ mode?: string; transcript?: string }>;
   startDialog(options?: { language?: string }): Promise<{ mode?: string; transcript?: string }>;
   stop(): Promise<void>;
-  startRecording(): Promise<{ started?: boolean; sampleRate?: number }>;
+  startRecording(options?: { stream?: boolean }): Promise<{
+    started?: boolean;
+    format?: string;
+    sampleRate?: number;
+    streamed?: boolean;
+  }>;
   stopRecording(): Promise<RecordedAudioEvent>;
   addListener(
     eventName: 'speechResult',
@@ -51,6 +64,10 @@ export interface NativeSpeechPlugin {
   addListener(
     eventName: 'recordLevel',
     listenerFunc: (event: RecordLevelEvent) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'recordChunk',
+    listenerFunc: (event: RecordChunkEvent) => void
   ): Promise<PluginListenerHandle>;
   addListener(
     eventName: 'recordAutoStop',

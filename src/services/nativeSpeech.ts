@@ -8,6 +8,7 @@ interface SpeechRecognitionAlternativeLike {
 
 interface SpeechRecognitionResultLike {
   0: SpeechRecognitionAlternativeLike;
+  isFinal?: boolean;
 }
 
 interface SpeechRecognitionEventLike {
@@ -17,6 +18,7 @@ interface SpeechRecognitionEventLike {
 interface SpeechRecognitionLike {
   lang: string;
   interimResults: boolean;
+  continuous?: boolean;
   maxAlternatives: number;
   start: () => void;
   stop: () => void;
@@ -45,13 +47,13 @@ export async function startVoiceRecognition(
   },
   options?: StartVoiceOptions
 ): Promise<SpeechSessionHandle | null> {
-  // 0) 首选：自己录音（APK 原生 MediaRecorder）+ 服务器 SenseVoice 转写。
+  // 0) 首选：自己录音（APK 原生实时流式 PCM / MediaRecorder）+ 服务器 SenseVoice 转写。
   // 部分国产 ROM 的系统语音服务即使授权了也会回「缺少麦克风权限」，
   // 自己录音不依赖它，权限拿得到就能用。
   if (options?.serverUrl) {
     try {
       const session = await startServerVoiceInput(options.serverUrl, {
-        onTranscript: (text) => callbacks.onTranscript(text, true),
+        onTranscript: callbacks.onTranscript,
         onStateChange: callbacks.onStateChange,
         onError: callbacks.onError,
         onBusyChange: options.onBusyChange,
@@ -166,20 +168,39 @@ export async function startVoiceRecognition(
   try {
     const rec = new SpeechRec();
     let cancelled = false;
+    let finalized = false;
+    let latestTranscript = '';
     rec.lang = 'zh-CN';
-    rec.interimResults = false;
+    rec.interimResults = true;
+    rec.continuous = true;
     rec.maxAlternatives = 1;
     rec.onresult = (event) => {
       if (cancelled) return;
-      const transcript = event.results[0]?.[0]?.transcript;
-      if (transcript) {
-        callbacks.onTranscript(transcript, true);
+      let finalPart = '';
+      let interimPart = '';
+      for (let i = 0; i < event.results.length; i += 1) {
+        const result = event.results[i];
+        const piece = result?.[0]?.transcript || '';
+        if (!piece) continue;
+        if (result.isFinal) {
+          finalPart += piece;
+        } else {
+          interimPart += piece;
+        }
+      }
+      const combined = (finalPart + interimPart).trim();
+      if (combined) {
+        latestTranscript = combined;
+        callbacks.onTranscript(combined, false);
       }
     };
     rec.onerror = (ev) => {
       if (cancelled) return;
       callbacks.onStateChange(false);
       const code = ev?.error || '';
+      if (code === 'no-speech' && latestTranscript) {
+        return;
+      }
       if (code === 'not-allowed' || code === 'service-not-allowed') {
         callbacks.onError('未获取麦克风权限或系统语音服务被拦截');
       } else {
@@ -189,6 +210,10 @@ export async function startVoiceRecognition(
     rec.onend = () => {
       if (cancelled) return;
       callbacks.onStateChange(false);
+      if (!finalized && latestTranscript) {
+        finalized = true;
+        callbacks.onTranscript(latestTranscript, true);
+      }
     };
     callbacks.onStateChange(true);
     rec.start();
@@ -203,6 +228,7 @@ export async function startVoiceRecognition(
       },
       cancel: () => {
         cancelled = true;
+        finalized = true;
         rec.onresult = null;
         rec.onerror = null;
         rec.onend = null;

@@ -1930,6 +1930,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
       {
         onTranscript: (transcript, isFinal) => {
           if (run !== inPlaceVoiceRunRef.current || inPlaceDiscardRef.current) return;
+          inPlaceTranscriptRef.current = transcript;
           setInPlaceTranscript(transcript);
           if (isFinal) {
             inPlaceSpeechRef.current = null;

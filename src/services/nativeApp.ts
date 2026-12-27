@@ -8,7 +8,7 @@ export function isNativeApp(): boolean {
 
 export async function syncNativeStatusBar(darkMode: boolean): Promise<void> {
   if (!Capacitor.isNativePlatform()) return;
-  const color = darkMode ? '#0E1014' : '#F6F7F9';
+  const color = darkMode ? '#171616' : '#FBFAFA';
   try {
     await setNativeWindowBackground(color, darkMode);
   } catch {

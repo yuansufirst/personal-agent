@@ -38,6 +38,13 @@ export const InPlaceVoiceDock: React.FC<InPlaceVoiceDockProps> = ({
 }) => {
   const activeVoice = listening || transcribing;
   const displayedReply = visibleAssistantText(miniReply?.reply || '');
+  const previewRef = React.useRef<HTMLDivElement | null>(null);
+
+  React.useEffect(() => {
+    if (previewRef.current) {
+      previewRef.current.scrollTop = previewRef.current.scrollHeight;
+    }
+  }, [transcript]);
 
   return (
     <div className="pointer-events-none fixed inset-x-0 bottom-[74px] z-40 px-4 lg:bottom-6 lg:left-[276px]">
@@ -109,11 +116,30 @@ export const InPlaceVoiceDock: React.FC<InPlaceVoiceDockProps> = ({
               transition={{ type: 'spring', stiffness: 420, damping: 32 }}
               className="pointer-events-auto space-y-2"
             >
-              {transcript.trim() && (
-                <div className="rounded-2xl border border-black/[0.07] bg-white px-3.5 py-2 text-xs leading-relaxed text-[var(--relay-text)] shadow-sm dark:border-white/10 dark:bg-zinc-900">
-                  {transcript}
+              <div className="relay-voice-preview" aria-live="polite">
+                <div className="flex items-center gap-2 text-[12px] font-medium text-[var(--relay-text-muted)]">
+                  {transcribing ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#0E8AA6] dark:text-[#38BDF8]" />
+                      <span>整理收尾中…</span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="relay-voice-live-dot" aria-hidden="true" />
+                      <span>{transcript.trim() ? '实时转写中' : '正在聆听，边说边转文字…'}</span>
+                    </>
+                  )}
                 </div>
-              )}
+                {transcript.trim() && (
+                  <div
+                    ref={previewRef}
+                    className="mt-1.5 max-h-32 overflow-y-auto text-[15px] leading-relaxed whitespace-pre-wrap break-words text-[var(--relay-text)]"
+                  >
+                    <span>{transcript}</span>
+                    {listening && <span className="relay-voice-live-caret" aria-hidden="true" />}
+                  </div>
+                )}
+              </div>
 
               <div className="chat-composer-glass flex min-h-[54px] items-center gap-2.5 rounded-full px-3 py-1.5">
                 <button
@@ -158,7 +184,7 @@ export const InPlaceVoiceDock: React.FC<InPlaceVoiceDockProps> = ({
                   type="button"
                   onClick={onConfirmSend}
                   aria-label="发送语音"
-                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-sky-200/90 text-sky-700 transition-all hover:bg-sky-300/90 active:scale-95 dark:bg-sky-500/25 dark:text-sky-300 dark:hover:bg-sky-500/35"
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#CFEBF4] text-[#0B5A70] transition-all hover:bg-[#BBE3F0] active:scale-95 dark:bg-[#173B4B] dark:text-[#7CD6EC] dark:hover:bg-[#1F4C60]"
                 >
                   <ArrowUp weight="bold" className="h-[18px] w-[18px]" />
                 </button>
