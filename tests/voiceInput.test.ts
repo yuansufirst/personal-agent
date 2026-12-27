@@ -25,7 +25,9 @@ cap.nativePromise = async (_plugin: string, method: string, options: any) => {
   return { started: true, mode: 'inline' };
 };
 const { startVoiceRecognition } = await import('../src/services/nativeSpeech');
+const { clearAsrStatusCache } = await import('../src/services/asrStream');
 const originalWindow = globalThis.window;
+const originalWebSocket = globalThis.WebSocket;
 let errors: string[], states: boolean[], busy: boolean[], transcripts: string[];
 let uploads: any[], uploadStatus: number;
 const callbacks = () => ({
@@ -35,18 +37,22 @@ const callbacks = () => ({
 });
 const options = () => ({ serverUrl: 'https://voice.example', onBusyChange: (value: boolean) => busy.push(value) });
 beforeEach(() => {
+  clearAsrStatusCache();
   nativeCalls = []; startFailure = null; stopResult = null; listeners.clear();
   errors = []; states = []; busy = []; transcripts = []; uploads = []; uploadStatus = 200;
   globalThis.window = { setTimeout, clearTimeout } as any;
   mock.method(Capacitor, 'isNativePlatform', () => true);
   mock.method(Capacitor, 'isPluginAvailable', () => true);
-  mock.method(globalThis, 'fetch', async (_url: any, init: RequestInit) => {
+  mock.method(globalThis, 'fetch', async (url: any, init: RequestInit) => {
+    if (String(url).includes('/api/asr/status')) {
+      return new Response('{}', { status: 404 });
+    }
     if (init.method === 'GET') return new Response('{}');
     uploads.push(JSON.parse(String(init.body)));
     return new Response(JSON.stringify(uploadStatus === 200 ? { ok: true, text: '测试语音' } : { error: '转写服务不可用' }), { status: uploadStatus });
   });
 });
-afterEach(() => { mock.restoreAll(); globalThis.window = originalWindow; });
+afterEach(() => { mock.restoreAll(); globalThis.window = originalWindow; globalThis.WebSocket = originalWebSocket; });
 
 test('native recorder failure preserves its cause instead of reporting system speech permissions', async () => {
   startFailure = new Error('录音启动失败：prepare failed');
@@ -90,9 +96,9 @@ test('native AAC is sent to the server once even if stop is tapped twice', async
   assert.deepEqual(errors, []);
 });
 
-test('native silence auto-stop still uploads and releases listeners', async () => {
+test('native max-duration auto-stop still uploads and releases listeners', async () => {
   await startVoiceRecognition(callbacks(), options());
-  listeners.get('recordAutoStop')?.({ durationMs: 1500 });
+  listeners.get('recordAutoStop')?.({ durationMs: 60000 });
   await setImmediate();
   assert.equal(uploads.length, 1);
   assert.deepEqual(transcripts, ['测试语音']);
@@ -188,156 +194,73 @@ test('finishing system speech still accepts its final result for sending', async
   assert.equal(listeners.size, 0);
 });
 
-test('streaming PCM chunks emit live interim preview while speaking and finish instantly without redundant upload', async () => {
-  const { pcmToBase64, joinTranscript } = await import('../src/services/voiceCapture');
-  assert.equal(joinTranscript('今天天气不错', '明天去公园'), '今天天气不错明天去公园');
-  assert.equal(joinTranscript('hello', 'world'), 'hello world');
+test('when server exposes /api/asr/status streaming, native PCM chunks stream over WebSocket with live interim and final text', async () => {
+  const sentFrames: Array<Uint8Array | string> = [];
+  let wsUrl = '';
+  let activeWs: any = null;
+
+  class FakeWebSocket {
+    static OPEN = 1;
+    static CONNECTING = 0;
+    readyState = 1;
+    binaryType = 'arraybuffer';
+    onopen: (() => void) | null = null;
+    onmessage: ((ev: { data: string }) => void) | null = null;
+    onerror: (() => void) | null = null;
+    onclose: (() => void) | null = null;
+    constructor(url: string) {
+      wsUrl = url;
+      activeWs = this;
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(data: Uint8Array | string) {
+      sentFrames.push(data);
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+  (globalThis as any).WebSocket = FakeWebSocket;
+
+  mock.method(globalThis, 'fetch', async (url: any) => {
+    if (String(url).includes('/api/asr/status')) {
+      return new Response(JSON.stringify({ ok: true, streaming: true, provider: 'doubao' }), {
+        status: 200,
+      });
+    }
+    return new Response('{}', { status: 404 });
+  });
 
   const events: Array<{ text: string; isFinal: boolean }> = [];
-  const speechChunk = new Int16Array(16000); // 1.0s of active speech
-  for (let i = 0; i < speechChunk.length; i += 1) {
-    speechChunk[i] = Math.round(Math.sin(i / 8) * 6000);
-  }
-  const speechB64 = pcmToBase64(speechChunk);
-
-  let uploadCount = 0;
-  mock.method(globalThis, 'fetch', async (_url: any, init: RequestInit) => {
-    if (init.method === 'GET') return new Response('{}');
-    uploadCount += 1;
-    uploads.push(JSON.parse(String(init.body)));
-    return new Response(JSON.stringify({ ok: true, text: '帮我查一下明天的天气' }), { status: 200 });
-  });
-
-  stopResult = Promise.resolve({
-    audio: speechB64,
-    format: 'pcm16',
-    sampleRate: 16000,
-    durationMs: 1000,
-    streamed: true,
-  });
-
   const session = await startVoiceRecognition(
     {
       onTranscript: (text, isFinal) => events.push({ text, isFinal }),
-      onStateChange: (value) => states.push(value),
-      onError: (error) => errors.push(error),
+      onStateChange: (v) => states.push(v),
+      onError: (e) => errors.push(e),
     },
-    options()
+    { serverUrl: 'https://voice.example', token: 'tok-123', onBusyChange: (v) => busy.push(v) }
   );
   assert.ok(session);
+  assert.equal(wsUrl, 'wss://voice.example/api/asr/stream?token=tok-123');
+  assert.equal(nativeCalls.includes('startRecording'), true);
 
-  // Feed 1.0s active speech while still recording -> triggers live interim preview
-  listeners.get('recordChunk')?.({ audio: speechB64, sampleRate: 16000, durationMs: 1000 });
-  await setImmediate();
-  await setImmediate();
+  // Native plugin emits a PCM chunk while user speaks
+  listeners.get('recordChunk')?.({ audio: 'AAECAw==', sampleRate: 16000, durationMs: 160 });
+  activeWs.onmessage?.({ data: JSON.stringify({ type: 'transcript', text: '豆包实时', isFinal: false }) });
 
-  assert.equal(uploadCount, 1);
-  assert.deepEqual(events, [{ text: '帮我查一下明天的天气', isFinal: false }]);
-
-  // User taps send right after -> no new speech arrived, so finish reuses preview with 0 extra uploads!
+  // User taps Stop -> finishes WebSocket stream and receives final text
   session.stop();
   await setImmediate();
+  activeWs.onmessage?.({ data: JSON.stringify({ type: 'final', text: '豆包实时转写成功。' }) });
   await setImmediate();
 
-  assert.equal(uploadCount, 1);
+  assert.equal(sentFrames.some((f) => f instanceof Uint8Array && f.byteLength === 4), true);
+  assert.equal(sentFrames.includes(JSON.stringify({ type: 'finish' })), true);
   assert.deepEqual(events, [
-    { text: '帮我查一下明天的天气', isFinal: false },
-    { text: '帮我查一下明天的天气', isFinal: true },
+    { text: '豆包实时', isFinal: false },
+    { text: '豆包实时转写成功。', isFinal: true },
   ]);
   assert.deepEqual(errors, []);
-  assert.equal(listeners.size, 0);
-});
-
-test('streaming voice commits completed sentences on pause and only transcribes the short tail on stop', async () => {
-  const { pcmToBase64 } = await import('../src/services/voiceCapture');
-  const events: Array<{ text: string; isFinal: boolean }> = [];
-
-  const makeTone = (ms: number, amp: number) => {
-    const arr = new Int16Array(Math.round((16000 * ms) / 1000));
-    for (let i = 0; i < arr.length; i += 1) {
-      arr[i] = amp > 0 ? Math.round(Math.sin(i / 7) * amp) : 0;
-    }
-    return pcmToBase64(arr);
-  };
-
-  const firstSpeech = makeTone(1000, 6000);
-  const pauseSilence = makeTone(800, 0);
-  const secondSpeech = makeTone(500, 6000);
-
-  const serverReplies = ['第一句话说完', '第二句收尾'];
-  let idx = 0;
-  mock.method(globalThis, 'fetch', async (_url: any, init: RequestInit) => {
-    if (init.method === 'GET') return new Response('{}');
-    uploads.push(JSON.parse(String(init.body)));
-    const text = serverReplies[Math.min(idx++, serverReplies.length - 1)];
-    return new Response(JSON.stringify({ ok: true, text }), { status: 200 });
-  });
-
-  stopResult = Promise.resolve({
-    audio: firstSpeech,
-    format: 'pcm16',
-    sampleRate: 16000,
-    durationMs: 2300,
-    streamed: true,
-  });
-
-  const session = await startVoiceRecognition(
-    {
-      onTranscript: (text, isFinal) => events.push({ text, isFinal }),
-      onStateChange: (value) => states.push(value),
-      onError: (error) => errors.push(error),
-    },
-    options()
-  );
-
-  // 1) First utterance -> live preview
-  listeners.get('recordChunk')?.({ audio: firstSpeech, sampleRate: 16000, durationMs: 1000 });
-  await setImmediate();
-  await setImmediate();
-  assert.equal(uploads.length, 1);
-
-  // 2) 800ms pause -> commits first utterance immediately without extra upload
-  listeners.get('recordChunk')?.({ audio: pauseSilence, sampleRate: 16000, durationMs: 800 });
-  await setImmediate();
-  assert.equal(uploads.length, 1);
-
-  // 3) Short second utterance + stop -> only uploads the 500ms tail!
-  listeners.get('recordChunk')?.({ audio: secondSpeech, sampleRate: 16000, durationMs: 500 });
-  session!.stop();
-  await setImmediate();
-  await setImmediate();
-
-  assert.equal(uploads.length, 2);
-  // The tail upload should be much smaller than the first 1000ms utterance
-  assert.ok(uploads[1].audio.length < uploads[0].audio.length);
-  const finalEvent = events[events.length - 1];
-  assert.deepEqual(finalEvent, { text: '第一句话说完第二句收尾', isFinal: true });
-  assert.deepEqual(errors, []);
-});
-
-test('cancelling mid-stream aborts live preview and suppresses late interim text', async () => {
-  const { pcmToBase64 } = await import('../src/services/voiceCapture');
-  const speech = new Int16Array(16000).fill(5000);
-  const speechB64 = pcmToBase64(speech);
-
-  let deliverLate!: (res: Response) => void;
-  let aborted = false;
-  mock.method(globalThis, 'fetch', async (_url: any, init: RequestInit) => {
-    if (init.method === 'GET') return new Response('{}');
-    init.signal?.addEventListener('abort', () => { aborted = true; });
-    return new Promise<Response>((resolve) => { deliverLate = resolve; });
-  });
-
-  const session = await startVoiceRecognition(callbacks(), options());
-  listeners.get('recordChunk')?.({ audio: speechB64, sampleRate: 16000, durationMs: 1000 });
-  await setImmediate();
-
-  session!.cancel();
-  assert.equal(aborted, true);
-  deliverLate(new Response(JSON.stringify({ ok: true, text: '取消后不该出现的字' })));
-  await setImmediate();
-
-  assert.deepEqual(transcripts, []);
-  assert.deepEqual(errors, []);
+  assert.equal(uploads.length, 0);
 });
 

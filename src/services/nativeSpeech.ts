@@ -33,8 +33,10 @@ export interface SpeechSessionHandle {
 }
 
 export interface StartVoiceOptions {
-  /** 服务器地址，配了就走「自己录音 + 服务器 SenseVoice 转写」这条路 */
+  /** 服务器地址，配了就优先走云端流式语音（豆包/阿里云百炼）或整段转写 */
   serverUrl?: string;
+  /** 可选网关认证令牌，供 /api/asr/status 与 /api/asr/stream 鉴权 */
+  token?: string;
   /** 录音结束到转写完成之间置 true，用来显示「识别中」 */
   onBusyChange?: (busy: boolean) => void;
 }
@@ -47,17 +49,21 @@ export async function startVoiceRecognition(
   },
   options?: StartVoiceOptions
 ): Promise<SpeechSessionHandle | null> {
-  // 0) 首选：自己录音（APK 原生实时流式 PCM / MediaRecorder）+ 服务器 SenseVoice 转写。
+  // 0) 首选：自己录音 + 云端实时流式识别（豆包/百炼）或整段转写。
   // 部分国产 ROM 的系统语音服务即使授权了也会回「缺少麦克风权限」，
   // 自己录音不依赖它，权限拿得到就能用。
   if (options?.serverUrl) {
     try {
-      const session = await startServerVoiceInput(options.serverUrl, {
-        onTranscript: callbacks.onTranscript,
-        onStateChange: callbacks.onStateChange,
-        onError: callbacks.onError,
-        onBusyChange: options.onBusyChange,
-      });
+      const session = await startServerVoiceInput(
+        options.serverUrl,
+        {
+          onTranscript: callbacks.onTranscript,
+          onStateChange: callbacks.onStateChange,
+          onError: callbacks.onError,
+          onBusyChange: options.onBusyChange,
+        },
+        options.token
+      );
       if (session) return session;
     } catch (error) {
       callbacks.onStateChange(false);

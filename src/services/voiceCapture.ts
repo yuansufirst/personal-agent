@@ -1,38 +1,30 @@
 /**
- * 语音输入：APK 使用原生实时 PCM16 流式录音（自动兼容回退 AAC），网页使用 getUserMedia，
- * 边说话边把语音片段增量发给服务器的 /api/transcribe（SenseVoice）实时预览转文字，
- * 同时在自然停顿处锁定已完成片段，显著减少说完话之后的等待时间。
- *
- * 为什么不走系统 SpeechRecognizer：部分国产 ROM（小米 HyperOS 等）即使已授予
- * RECORD_AUDIO，语音识别服务仍会回 ERROR_INSUFFICIENT_PERMISSIONS(9)，
- * 表现为「点麦克风没反应/提示缺少麦克风权限」。
+ * 语音输入：
+ * 1. 若云端已启用实时流式语音（/api/asr/status -> 豆包或阿里云百炼），
+ *    APK 原生 AudioRecord / 网页 AudioContext 实时推送 16kHz PCM 帧到 WebSocket /api/asr/stream，
+ *    实现边说边出字、点停止瞬间定稿；
+ * 2. 若云端未启用流式接口，自动无缝回退到轻量 AAC 录音 + POST /api/transcribe。
+ * 两种模式均取消停顿自动停止，由用户点击「停止」或「发送」手动结束。
  */
 import { Capacitor, type PluginListenerHandle } from '@capacitor/core';
 import { NativeSpeech } from './speechPlugin';
+import {
+  base64ToUint8Array,
+  openAsrStreamSocket,
+  probeStreamingAsr,
+} from './asrStream';
 
 const TARGET_SAMPLE_RATE = 16000;
 const MAX_RECORD_MS = 60_000;
 const MIN_SPEECH_MS = 300;
-
-// Real-time incremental transcription tuning (16kHz mono PCM16)
-const SPEECH_RMS_THRESHOLD = 0.012;
-const FIRST_PREVIEW_MIN_MS = 650;
-const NEXT_PREVIEW_DELTA_SAMPLES = Math.round(TARGET_SAMPLE_RATE * 0.8); // ~0.8s new audio
-const MIN_PREVIEW_INTERVAL_MS = 850;
-const COMMIT_SILENCE_MS = 720;
-const COMMIT_MIN_SEGMENT_MS = 850;
-const SOFT_SEGMENT_CAP_MS = 6000;
-const HARD_SEGMENT_CAP_MS = 8000;
-const COVERED_TAIL_TOLERANCE_SAMPLES = Math.round(TARGET_SAMPLE_RATE * 0.16); // ~160ms
+const WEB_STREAM_CHUNK_SAMPLES = 2560; // 160ms @ 16kHz
 
 export interface CapturedAudio {
   base64: string;
-  tailBase64?: string;
   format: 'pcm16' | 'aac';
   sampleRate: number;
   durationMs: number;
   bytes: number;
-  streamed?: boolean;
 }
 
 export interface VoiceSessionHandle {
@@ -49,6 +41,10 @@ export interface VoiceInputCallbacks {
 
 interface CaptureSource {
   stop: () => Promise<CapturedAudio>;
+}
+
+interface StreamingCaptureSource {
+  stop: () => Promise<void>;
 }
 
 type AudioContextCtor = new (options?: AudioContextOptions) => AudioContext;
@@ -87,8 +83,8 @@ function floatToPcm16(input: Float32Array): Int16Array {
   return output;
 }
 
-function concatInt16(chunks: Int16Array[], total: number): Int16Array {
-  const merged = new Int16Array(total);
+function concatFloat32(chunks: Float32Array[], total: number): Float32Array {
+  const merged = new Float32Array(total);
   let offset = 0;
   for (const chunk of chunks) {
     merged.set(chunk, offset);
@@ -109,49 +105,11 @@ export function pcmToBase64(pcm: Int16Array): string {
   return btoa(binary);
 }
 
-/** base64 (little-endian PCM16) → Int16Array。 */
-export function base64ToPcm16(base64: string): Int16Array {
-  if (!base64) return new Int16Array(0);
-  const binary = atob(base64);
-  const evenLength = binary.length - (binary.length % 2);
-  const bytes = new Uint8Array(evenLength);
-  for (let i = 0; i < evenLength; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const samples = new Int16Array(evenLength / 2);
-  for (let i = 0; i < samples.length; i += 1) {
-    samples[i] = view.getInt16(i * 2, true);
-  }
-  return samples;
-}
-
-/** 计算一段 PCM16 音频的归一化 RMS 能量（0~1）。 */
-export function computePcmRms(pcm: Int16Array): number {
-  if (pcm.length === 0) return 0;
-  let sumSq = 0;
-  for (let i = 0; i < pcm.length; i += 1) {
-    const s = pcm[i];
-    sumSq += s * s;
-  }
-  return Math.sqrt(sumSq / pcm.length) / 32768;
-}
-
-/** 拼接两段中英文转写文本，中文之间不插多余空格，英文词之间自动补空格。 */
-export function joinTranscript(base: string, next: string): string {
-  const left = (base || '').trim();
-  const right = (next || '').trim();
-  if (!left) return right;
-  if (!right) return left;
-  const needSpace = /[A-Za-z0-9]$/.test(left) && /^[A-Za-z0-9]/.test(right);
-  return needSpace ? `${left} ${right}` : `${left}${right}`;
-}
-
-/** APK 内使用原生实时 PCM16 / MediaRecorder 录音，不经 WebView 的录音授权层。 */
-async function startNativeCapture(
-  onAutoStop: () => void,
-  onPcmChunk: (pcm: Int16Array) => void
-): Promise<CaptureSource | null> {
+/** APK 原生 16kHz PCM 流式采集（供豆包 / 阿里云百炼 WebSocket 实时识别）。 */
+async function startNativePcmStream(
+  onChunk: (bytes: Uint8Array) => void,
+  onAutoStop: () => void
+): Promise<StreamingCaptureSource | null> {
   if (!Capacitor.isNativePlatform()) return null;
   if (!Capacitor.isPluginAvailable('NativeSpeech')) {
     throw new Error('安装包中的原生录音组件不可用，请更新安装包后重试');
@@ -159,54 +117,37 @@ async function startNativeCapture(
   const handles: PluginListenerHandle[] = [];
   try {
     handles.push(
-      await NativeSpeech.addListener('recordAutoStop', () => {
-        onAutoStop();
+      await NativeSpeech.addListener('recordChunk', (ev) => {
+        if (ev?.audio) {
+          onChunk(base64ToUint8Array(ev.audio));
+        }
       })
     );
     handles.push(
-      await NativeSpeech.addListener('recordChunk', (ev) => {
-        if (!ev?.audio) return;
-        try {
-          const pcm = base64ToPcm16(ev.audio);
-          if (pcm.length > 0) onPcmChunk(pcm);
-        } catch {
-          // ignore malformed chunk
-        }
+      await NativeSpeech.addListener('recordAutoStop', () => {
+        onAutoStop();
       })
     );
     await NativeSpeech.startRecording({ stream: true });
   } catch (error) {
     for (const handle of handles) void handle.remove();
-    // In an APK the native recorder owns microphone permission. Do not hide
-    // its failure behind WebView / system speech permission errors.
     throw error;
   }
   return {
     stop: async () => {
       for (const handle of handles) void handle.remove();
-      const res = await NativeSpeech.stopRecording();
-      const base64 = res.audio || '';
-      return {
-        base64,
-        tailBase64: res.tailAudio || undefined,
-        format: res.format === 'pcm16' ? 'pcm16' : 'aac',
-        sampleRate: res.sampleRate || TARGET_SAMPLE_RATE,
-        durationMs: res.durationMs || 0,
-        bytes: Math.floor((base64.length * 3) / 4),
-        streamed: Boolean(res.streamed),
-      };
+      await NativeSpeech.stopRecording().catch(() => undefined);
     },
   };
 }
 
-/** 网页录音（PWA / 浏览器 / 原生不可用时的兜底），实时吐出 16kHz PCM16 分片。 */
-async function startWebCapture(
-  onAutoStop: () => void,
-  onPcmChunk: (pcm: Int16Array) => void
-): Promise<CaptureSource | null> {
+/** 网页 16kHz PCM 实时分块采集（每 160ms 推一帧二进制 PCM）。 */
+async function startWebPcmStream(
+  onChunk: (bytes: Uint8Array) => void,
+  onAutoStop: () => void
+): Promise<StreamingCaptureSource | null> {
   const AudioCtor = getAudioContextCtor();
-  if (!AudioCtor) return null;
-  if (!navigator.mediaDevices?.getUserMedia) return null;
+  if (!AudioCtor || !navigator.mediaDevices?.getUserMedia) return null;
 
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: {
@@ -223,8 +164,131 @@ async function startWebCapture(
   const inputRate = context.sampleRate || 48000;
   const source = context.createMediaStreamSource(stream);
   const processor = context.createScriptProcessor(4096, 1, 1);
-  const pcmChunks: Int16Array[] = [];
-  let totalPcmSamples = 0;
+  let pendingPcm = new Int16Array(0);
+  let closed = false;
+
+  const flushChunk = (force: boolean) => {
+    while (pendingPcm.length >= WEB_STREAM_CHUNK_SAMPLES) {
+      const slice = pendingPcm.subarray(0, WEB_STREAM_CHUNK_SAMPLES);
+      const copy = new Uint8Array(slice.byteLength);
+      copy.set(new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength));
+      onChunk(copy);
+      pendingPcm = pendingPcm.slice(WEB_STREAM_CHUNK_SAMPLES);
+    }
+    if (force && pendingPcm.length > 0) {
+      const copy = new Uint8Array(pendingPcm.byteLength);
+      copy.set(new Uint8Array(pendingPcm.buffer, pendingPcm.byteOffset, pendingPcm.byteLength));
+      onChunk(copy);
+      pendingPcm = new Int16Array(0);
+    }
+  };
+
+  processor.onaudioprocess = (event) => {
+    if (closed) return;
+    const channel = event.inputBuffer.getChannelData(0);
+    const resampled = resampleTo16k(channel, inputRate);
+    const pcm = floatToPcm16(resampled);
+    const merged = new Int16Array(pendingPcm.length + pcm.length);
+    merged.set(pendingPcm, 0);
+    merged.set(pcm, pendingPcm.length);
+    pendingPcm = merged;
+    flushChunk(false);
+  };
+
+  source.connect(processor);
+  processor.connect(context.destination);
+
+  const teardown = () => {
+    if (closed) return;
+    closed = true;
+    processor.onaudioprocess = null;
+    try {
+      processor.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      source.disconnect();
+    } catch {
+      // ignore
+    }
+    for (const track of stream.getTracks()) track.stop();
+    void context.close().catch(() => undefined);
+  };
+
+  const hardStop = window.setTimeout(() => {
+    flushChunk(true);
+    teardown();
+    onAutoStop();
+  }, MAX_RECORD_MS);
+
+  return {
+    stop: async () => {
+      window.clearTimeout(hardStop);
+      flushChunk(true);
+      teardown();
+    },
+  };
+}
+
+/** APK 内使用原生 MediaRecorder 录 AAC，不经 WebView 的录音授权层（整段兜底路径）。 */
+async function startNativeCapture(onAutoStop: () => void): Promise<CaptureSource | null> {
+  if (!Capacitor.isNativePlatform()) return null;
+  if (!Capacitor.isPluginAvailable('NativeSpeech')) {
+    throw new Error('安装包中的原生录音组件不可用，请更新安装包后重试');
+  }
+  const handles: PluginListenerHandle[] = [];
+  try {
+    handles.push(
+      await NativeSpeech.addListener('recordAutoStop', () => {
+        onAutoStop();
+      })
+    );
+    await NativeSpeech.startRecording();
+  } catch (error) {
+    for (const handle of handles) void handle.remove();
+    // In an APK the native recorder owns microphone permission. Do not hide
+    // its failure behind WebView / system speech permission errors.
+    throw error;
+  }
+  return {
+    stop: async () => {
+      for (const handle of handles) void handle.remove();
+      const res = await NativeSpeech.stopRecording();
+      const base64 = res.audio || '';
+      return {
+        base64,
+        format: res.format === 'pcm16' ? 'pcm16' : 'aac',
+        sampleRate: res.sampleRate || TARGET_SAMPLE_RATE,
+        durationMs: res.durationMs || 0,
+        bytes: Math.floor((base64.length * 3) / 4),
+      };
+    },
+  };
+}
+
+/** 网页录音（整段兜底路径）。 */
+async function startWebCapture(onAutoStop: () => void): Promise<CaptureSource | null> {
+  const AudioCtor = getAudioContextCtor();
+  if (!AudioCtor) return null;
+  if (!navigator.mediaDevices?.getUserMedia) return null;
+
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: {
+      channelCount: 1,
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    },
+    video: false,
+  });
+
+  const context = new AudioCtor();
+  void context.resume().catch(() => undefined);
+  const source = context.createMediaStreamSource(stream);
+  const processor = context.createScriptProcessor(4096, 1, 1);
+  const chunks: Float32Array[] = [];
+  let total = 0;
   let closed = false;
 
   processor.onaudioprocess = (event) => {
@@ -232,12 +296,8 @@ async function startWebCapture(
     const channel = event.inputBuffer.getChannelData(0);
     const copy = new Float32Array(channel.length);
     copy.set(channel);
-    const resampled = resampleTo16k(copy, inputRate);
-    const pcm = floatToPcm16(resampled);
-    if (pcm.length === 0) return;
-    pcmChunks.push(pcm);
-    totalPcmSamples += pcm.length;
-    onPcmChunk(pcm);
+    chunks.push(copy);
+    total += copy.length;
   };
 
   source.connect(processor);
@@ -269,33 +329,32 @@ async function startWebCapture(
   return {
     stop: async () => {
       window.clearTimeout(hardStop);
+      const inputRate = context.sampleRate || 48000;
       teardown();
-      const merged = totalPcmSamples > 0 ? concatInt16(pcmChunks, totalPcmSamples) : new Int16Array(0);
+      const raw = total > 0 ? concatFloat32(chunks, total) : new Float32Array(0);
+      const resampled = resampleTo16k(raw, inputRate);
+      const pcm = floatToPcm16(resampled);
+      const base64 = pcmToBase64(pcm);
       return {
-        base64: merged.length > 0 ? pcmToBase64(merged) : '',
+        base64,
         format: 'pcm16',
         sampleRate: TARGET_SAMPLE_RATE,
-        durationMs: Math.round((totalPcmSamples / TARGET_SAMPLE_RATE) * 1000),
-        bytes: merged.byteLength,
-        streamed: true,
+        durationMs: Math.round((raw.length / inputRate) * 1000),
+        bytes: pcm.byteLength,
       };
     },
   };
 }
 
-/** 把录音发给服务器转写，返回识别文本。 */
+/** 把整段录音发给服务器转写（兜底路径），返回识别文本。 */
 export async function transcribePcm(
   serverUrl: string,
   captured: CapturedAudio,
-  signal?: AbortSignal,
-  opts?: { allowEmpty?: boolean }
+  signal?: AbortSignal
 ): Promise<string> {
   const base = (serverUrl || '').trim().replace(/\/+$/, '');
   if (!base) throw new Error('未配置服务器地址，无法上传语音');
-  if (!captured.base64) {
-    if (opts?.allowEmpty) return '';
-    throw new Error('没有录到声音，请重试');
-  }
+  if (!captured.base64) throw new Error('没有录到声音，请重试');
 
   const res = await fetch(`${base}/api/transcribe`, {
     method: 'POST',
@@ -321,14 +380,11 @@ export async function transcribePcm(
     throw new Error(data.error || `语音转写失败（HTTP ${res.status}）`);
   }
   const text = (data.text || '').trim();
-  if (!text) {
-    if (opts?.allowEmpty) return '';
-    throw new Error('没听清，再说一次试试');
-  }
+  if (!text) throw new Error('没听清，再说一次试试');
   return text;
 }
 
-/** 录音开始前先把 TCP/TLS 通道焐热，省得开口后才建连（中继链路建连很慢）。 */
+/** 录音开始前先把 TCP/TLS 通道焐热，省得停止后才建连。 */
 function warmUpTranscribe(serverUrl: string): void {
   const base = (serverUrl || '').trim().replace(/\/+$/, '');
   if (!base) return;
@@ -339,243 +395,128 @@ function warmUpTranscribe(serverUrl: string): void {
   }
 }
 
-function buildPcmCapturedAudio(pcm: Int16Array): CapturedAudio {
+/** 实时 WebSocket 流式语音会话（豆包 / 阿里云百炼）。 */
+async function startStreamingVoiceSession(
+  serverUrl: string,
+  token: string | undefined,
+  callbacks: VoiceInputCallbacks
+): Promise<VoiceSessionHandle | null> {
+  let autoStopRef: (() => void) | null = null;
+  let finishing = false;
+  let cancelled = false;
+  let audioBytesSent = 0;
+
+  let socket: ReturnType<typeof openAsrStreamSocket> | null = null;
+  let capture: StreamingCaptureSource | null = null;
+
+  const onChunk = (bytes: Uint8Array) => {
+    if (cancelled || finishing || bytes.byteLength === 0) return;
+    audioBytesSent += bytes.byteLength;
+    socket?.sendPcm(bytes);
+  };
+
+  const triggerAutoStop = () => autoStopRef?.();
+
+  // Start audio capture first so any mic permission error surfaces immediately
+  capture = await startNativePcmStream(onChunk, triggerAutoStop);
+  if (!capture) {
+    try {
+      capture = await startWebPcmStream(onChunk, triggerAutoStop);
+    } catch (err) {
+      throw new Error(err instanceof Error ? err.message : '麦克风启动失败');
+    }
+  }
+  if (!capture) return null;
+
+  const activeCapture = capture;
+
+  socket = openAsrStreamSocket(serverUrl, token, {
+    onTranscript: (text) => {
+      if (cancelled) return;
+      callbacks.onTranscript(text, false);
+    },
+    onFinal: (text) => {
+      if (cancelled) return;
+      finishing = true;
+      callbacks.onStateChange(false);
+      callbacks.onBusyChange?.(false);
+      callbacks.onTranscript(text, true);
+    },
+    onError: (message) => {
+      if (cancelled) return;
+      finishing = true;
+      void activeCapture.stop().catch(() => undefined);
+      callbacks.onStateChange(false);
+      callbacks.onBusyChange?.(false);
+      callbacks.onError(message);
+    },
+  });
+
+  const finish = async () => {
+    if (finishing || cancelled) return;
+    finishing = true;
+    callbacks.onStateChange(false);
+    callbacks.onBusyChange?.(true);
+    await activeCapture.stop().catch(() => undefined);
+    if (cancelled) return;
+    if (audioBytesSent === 0) {
+      socket?.cancel();
+      callbacks.onBusyChange?.(false);
+      callbacks.onError('说话时间太短，再按一次试试');
+      return;
+    }
+    socket?.finish();
+  };
+
+  autoStopRef = () => {
+    void finish();
+  };
+
+  callbacks.onStateChange(true);
+
   return {
-    base64: pcm.length > 0 ? pcmToBase64(pcm) : '',
-    format: 'pcm16',
-    sampleRate: TARGET_SAMPLE_RATE,
-    durationMs: Math.round((pcm.length / TARGET_SAMPLE_RATE) * 1000),
-    bytes: pcm.byteLength,
+    stop: () => {
+      void finish();
+    },
+    cancel: () => {
+      if (cancelled) return;
+      cancelled = true;
+      autoStopRef = null;
+      socket?.cancel();
+      if (!finishing) {
+        finishing = true;
+        void activeCapture.stop().catch(() => undefined);
+      }
+      callbacks.onStateChange(false);
+      callbacks.onBusyChange?.(false);
+    },
   };
 }
 
 /**
- * 启动「本地录音 + 服务器实时增量转写」的语音输入。
- * 返回 null 表示网页不支持录音；启动失败保留原始错误，避免误报系统识别权限。
+ * 启动服务器语音输入：
+ * - 若云端已启用 /api/asr/stream（豆包或阿里云百炼），直接走真流式 WebSocket 边说边出字；
+ * - 否则自动回退到轻量 AAC 录音 + POST /api/transcribe。
  */
 export async function startServerVoiceInput(
   serverUrl: string,
-  callbacks: VoiceInputCallbacks
+  callbacks: VoiceInputCallbacks,
+  token?: string
 ): Promise<VoiceSessionHandle | null> {
+  const streamStatus = await probeStreamingAsr(serverUrl, token);
+  if (streamStatus.available) {
+    return startStreamingVoiceSession(serverUrl, token, callbacks);
+  }
+
   let autoStopRef: (() => void) | null = null;
   const triggerAutoStop = () => autoStopRef?.();
 
-  // --- Real-time streaming state ---
-  let hasStreamedChunks = false;
-  let committedText = '';
-  let livePreviewText = '';
-  let lastEmittedText = '';
-
-  let pendingChunks: Int16Array[] = [];
-  let pendingSamples = 0;
-  let segmentHasSpeech = false;
-  let silenceMs = 0;
-  let lastSpeechSampleInSegment = 0;
-  let lastPreviewSamples = 0;
-  let lastPreviewText = '';
-  let lastPreviewStartedAt = 0;
-  let segmentVersion = 0;
-
-  interface CommitJob {
-    pcm: Int16Array;
-    fallbackText: string;
-  }
-  const commitQueue: CommitJob[] = [];
-
-  interface InFlightJob {
-    kind: 'preview' | 'commit';
-    samples: number;
-    version: number;
-    controller: AbortController;
-    promise: Promise<void>;
-  }
-  const workerState: { inFlight: InFlightJob | null } = { inFlight: null };
-
-  let finishing = false;
-  let cancelled = false;
-  let finalController: AbortController | null = null;
-
-  const emitInterim = () => {
-    if (cancelled || finishing) return;
-    const combined = joinTranscript(committedText, livePreviewText);
-    if (combined && combined !== lastEmittedText) {
-      lastEmittedText = combined;
-      callbacks.onTranscript(combined, false);
-    }
-  };
-
-  const pumpWorker = () => {
-    if (cancelled || workerState.inFlight) return;
-
-    // 1) Drain completed utterances first so they lock in without blocking live speech.
-    if (commitQueue.length > 0) {
-      const job = commitQueue.shift()!;
-      const reqController = new AbortController();
-      const timer = window.setTimeout(() => reqController.abort(), 30_000);
-      const promise = (async () => {
-        try {
-          const text = await transcribePcm(
-            serverUrl,
-            buildPcmCapturedAudio(job.pcm),
-            reqController.signal,
-            { allowEmpty: true }
-          );
-          if (cancelled) return;
-          const resolved = text || job.fallbackText;
-          if (resolved) {
-            committedText = joinTranscript(committedText, resolved);
-            emitInterim();
-          }
-        } catch {
-          if (!cancelled && job.fallbackText) {
-            committedText = joinTranscript(committedText, job.fallbackText);
-            emitInterim();
-          }
-        } finally {
-          window.clearTimeout(timer);
-          if (workerState.inFlight?.controller === reqController) {
-            workerState.inFlight = null;
-          }
-          if (!cancelled && !finishing) {
-            pumpWorker();
-          }
-        }
-      })();
-      workerState.inFlight = {
-        kind: 'commit',
-        samples: job.pcm.length,
-        version: -1,
-        controller: reqController,
-        promise,
-      };
-      return;
-    }
-
-    // 2) While actively speaking, schedule a rolling live preview on the current segment.
-    if (finishing || !segmentHasSpeech) return;
-    const pendingMs = (pendingSamples / TARGET_SAMPLE_RATE) * 1000;
-    if (pendingMs < FIRST_PREVIEW_MIN_MS) return;
-    const hasNewSpeech = lastSpeechSampleInSegment > lastPreviewSamples + COVERED_TAIL_TOLERANCE_SAMPLES;
-    if (!hasNewSpeech) return;
-    const deltaSamples = pendingSamples - lastPreviewSamples;
-    const minDelta = lastPreviewSamples === 0
-      ? Math.round((TARGET_SAMPLE_RATE * FIRST_PREVIEW_MIN_MS) / 1000)
-      : NEXT_PREVIEW_DELTA_SAMPLES;
-    if (deltaSamples < minDelta) return;
-    const now = Date.now();
-    if (lastPreviewStartedAt > 0 && now - lastPreviewStartedAt < MIN_PREVIEW_INTERVAL_MS) return;
-
-    const snapVersion = segmentVersion;
-    const snapSamples = pendingSamples;
-    const snapPcm = concatInt16(pendingChunks, snapSamples);
-    lastPreviewStartedAt = now;
-
-    const reqController = new AbortController();
-    const timer = window.setTimeout(() => reqController.abort(), 20_000);
-    const promise = (async () => {
-      try {
-        const text = await transcribePcm(
-          serverUrl,
-          buildPcmCapturedAudio(snapPcm),
-          reqController.signal,
-          { allowEmpty: true }
-        );
-        if (cancelled) return;
-        if (snapVersion === segmentVersion) {
-          lastPreviewSamples = snapSamples;
-          if (text) {
-            lastPreviewText = text;
-            livePreviewText = text;
-            emitInterim();
-          }
-        }
-      } catch {
-        // Silently ignore transient interim preview failures while user is still speaking.
-      } finally {
-        window.clearTimeout(timer);
-        if (workerState.inFlight?.controller === reqController) {
-          workerState.inFlight = null;
-        }
-        if (!cancelled && !finishing) {
-          pumpWorker();
-        }
-      }
-    })();
-
-    workerState.inFlight = {
-      kind: 'preview',
-      samples: snapSamples,
-      version: snapVersion,
-      controller: reqController,
-      promise,
-    };
-  };
-
-  const commitCurrentSegment = () => {
-    if (!segmentHasSpeech || pendingSamples === 0) return;
-    const segmentPcm = concatInt16(pendingChunks, pendingSamples);
-    const previewSnapshot = lastPreviewText.trim();
-    const coveredByPreview =
-      previewSnapshot.length > 0 &&
-      lastSpeechSampleInSegment <= lastPreviewSamples + COVERED_TAIL_TOLERANCE_SAMPLES;
-
-    // Reset current segment buffer so the next utterance starts fresh.
-    pendingChunks = [];
-    pendingSamples = 0;
-    segmentHasSpeech = false;
-    silenceMs = 0;
-    lastSpeechSampleInSegment = 0;
-    lastPreviewSamples = 0;
-    lastPreviewText = '';
-    livePreviewText = '';
-    segmentVersion += 1;
-
-    if (coveredByPreview) {
-      committedText = joinTranscript(committedText, previewSnapshot);
-      emitInterim();
-    } else {
-      commitQueue.push({ pcm: segmentPcm, fallbackText: previewSnapshot });
-      pumpWorker();
-    }
-  };
-
-  const handlePcmChunk = (pcm: Int16Array) => {
-    if (cancelled || finishing || pcm.length === 0) return;
-    hasStreamedChunks = true;
-    const rms = computePcmRms(pcm);
-    const chunkMs = (pcm.length / TARGET_SAMPLE_RATE) * 1000;
-
-    pendingChunks.push(pcm);
-    pendingSamples += pcm.length;
-
-    if (rms >= SPEECH_RMS_THRESHOLD) {
-      segmentHasSpeech = true;
-      silenceMs = 0;
-      lastSpeechSampleInSegment = pendingSamples;
-    } else if (segmentHasSpeech) {
-      silenceMs += chunkMs;
-    }
-
-    const pendingMs = (pendingSamples / TARGET_SAMPLE_RATE) * 1000;
-    const naturalPauseCommit =
-      segmentHasSpeech && silenceMs >= COMMIT_SILENCE_MS && pendingMs >= COMMIT_MIN_SEGMENT_MS;
-    const softCapCommit =
-      segmentHasSpeech && pendingMs >= SOFT_SEGMENT_CAP_MS && rms < SPEECH_RMS_THRESHOLD * 2;
-    const hardCapCommit = segmentHasSpeech && pendingMs >= HARD_SEGMENT_CAP_MS;
-
-    if (naturalPauseCommit || softCapCommit || hardCapCommit) {
-      commitCurrentSegment();
-    } else {
-      pumpWorker();
-    }
-  };
-
   warmUpTranscribe(serverUrl);
 
-  let source = await startNativeCapture(triggerAutoStop, handlePcmChunk);
+  let source = await startNativeCapture(triggerAutoStop);
   if (!source) {
     try {
-      source = await startWebCapture(triggerAutoStop, handlePcmChunk);
+      source = await startWebCapture(triggerAutoStop);
     } catch (err) {
       throw new Error(err instanceof Error ? err.message : '麦克风启动失败');
     }
@@ -583,6 +524,9 @@ export async function startServerVoiceInput(
   if (!source) return null;
 
   const capture = source;
+  let finishing = false;
+  let cancelled = false;
+  let controller: AbortController | null = null;
 
   const finish = async () => {
     if (finishing || cancelled) return;
@@ -593,134 +537,18 @@ export async function startServerVoiceInput(
     try {
       recorded = await capture.stop();
       if (cancelled) return;
-
-      // Legacy / non-streaming path (e.g. older APK MediaRecorder AAC)
-      if (!hasStreamedChunks && !recorded.streamed) {
-        if (recorded.durationMs < MIN_SPEECH_MS || recorded.bytes === 0) {
-          callbacks.onError('说话时间太短，再按一次试试');
-          return;
-        }
-        const requestController = new AbortController();
-        finalController = requestController;
-        const timer = window.setTimeout(() => requestController.abort(), 60_000);
-        try {
-          const text = await transcribePcm(serverUrl, recorded, requestController.signal);
-          if (!cancelled) callbacks.onTranscript(text, true);
-        } finally {
-          window.clearTimeout(timer);
-        }
+      if (recorded.durationMs < MIN_SPEECH_MS || recorded.bytes === 0) {
+        callbacks.onError('说话时间太短，再按一次试试');
         return;
       }
-
-      // Append any final un-emitted tail PCM16 from native AudioRecord.
-      if (recorded.tailBase64) {
-        try {
-          const tailPcm = base64ToPcm16(recorded.tailBase64);
-          if (tailPcm.length > 0) {
-            const rms = computePcmRms(tailPcm);
-            pendingChunks.push(tailPcm);
-            pendingSamples += tailPcm.length;
-            if (rms >= SPEECH_RMS_THRESHOLD) {
-              segmentHasSpeech = true;
-              lastSpeechSampleInSegment = pendingSamples;
-            }
-          }
-        } catch {
-          // ignore malformed tail
-        }
-      }
-
-      // Handle any already in-flight request cleanly:
-      // - If it's a commit job, wait for it so earlier sentences aren't lost.
-      // - If it's a preview job that already covers all speech up to stop, reuse it!
-      // - Otherwise abort the stale preview so we transcribe only the final tail right away.
-      if (workerState.inFlight) {
-        const activeJob = workerState.inFlight;
-        if (activeJob.kind === 'commit') {
-          await activeJob.promise;
-        } else if (
-          activeJob.version === segmentVersion &&
-          lastSpeechSampleInSegment <= activeJob.samples + COVERED_TAIL_TOLERANCE_SAMPLES
-        ) {
-          await activeJob.promise;
-        } else {
-          activeJob.controller.abort();
-          await activeJob.promise.catch(() => undefined);
-        }
-      }
-      if (cancelled) return;
-
-      // Drain any remaining queued completed segments.
-      while (commitQueue.length > 0 && !cancelled) {
-        const job = commitQueue.shift()!;
-        const reqController = new AbortController();
-        finalController = reqController;
-        const timer = window.setTimeout(() => reqController.abort(), 30_000);
-        try {
-          const text = await transcribePcm(
-            serverUrl,
-            buildPcmCapturedAudio(job.pcm),
-            reqController.signal,
-            { allowEmpty: true }
-          );
-          if (cancelled) return;
-          const resolved = text || job.fallbackText;
-          if (resolved) committedText = joinTranscript(committedText, resolved);
-        } catch {
-          if (job.fallbackText) {
-            committedText = joinTranscript(committedText, job.fallbackText);
-          }
-        } finally {
-          window.clearTimeout(timer);
-        }
-      }
-      if (cancelled) return;
-
-      // Determine whether the small trailing unfinalized segment still needs a final request.
-      const existingPreview = (lastPreviewText || livePreviewText).trim();
-      const uncoveredSpeech =
-        segmentHasSpeech &&
-        lastSpeechSampleInSegment > lastPreviewSamples + COVERED_TAIL_TOLERANCE_SAMPLES;
-      const needsFirstTranscribe =
-        pendingSamples >= Math.round((TARGET_SAMPLE_RATE * MIN_SPEECH_MS) / 1000) &&
-        !existingPreview &&
-        !committedText.trim();
-
-      let tailText = existingPreview;
-      if ((uncoveredSpeech || needsFirstTranscribe) && pendingSamples > 0) {
-        const tailPcm = concatInt16(pendingChunks, pendingSamples);
-        const requestController = new AbortController();
-        finalController = requestController;
-        const timer = window.setTimeout(() => requestController.abort(), 45_000);
-        try {
-          const recognized = await transcribePcm(
-            serverUrl,
-            buildPcmCapturedAudio(tailPcm),
-            requestController.signal,
-            { allowEmpty: Boolean(committedText.trim() || existingPreview) }
-          );
-          if (cancelled) return;
-          if (recognized) {
-            tailText = recognized;
-          }
-        } catch (err) {
-          if (cancelled) return;
-          // If we already have earlier committed/preview text, preserve it instead of discarding!
-          if (!committedText.trim() && !existingPreview) {
-            throw err;
-          }
-        } finally {
-          window.clearTimeout(timer);
-        }
-      }
-
-      const finalText = joinTranscript(committedText, tailText).trim();
-      if (finalText) {
-        if (!cancelled) callbacks.onTranscript(finalText, true);
-      } else if (recorded.durationMs < MIN_SPEECH_MS || recorded.bytes === 0) {
-        callbacks.onError('说话时间太短，再按一次试试');
-      } else {
-        callbacks.onError('语音失败：没听清，再说一次试试');
+      const requestController = new AbortController();
+      controller = requestController;
+      const timer = window.setTimeout(() => requestController.abort(), 60_000);
+      try {
+        const text = await transcribePcm(serverUrl, recorded, requestController.signal);
+        if (!cancelled) callbacks.onTranscript(text, true);
+      } finally {
+        window.clearTimeout(timer);
       }
     } catch (err) {
       if (cancelled) return;
@@ -730,7 +558,7 @@ export async function startServerVoiceInput(
         : '';
       callbacks.onError(`语音失败：${reason}${detail}`);
     } finally {
-      finalController = null;
+      controller = null;
       if (!cancelled) callbacks.onBusyChange?.(false);
     }
   };
@@ -748,9 +576,7 @@ export async function startServerVoiceInput(
       if (cancelled) return;
       cancelled = true;
       autoStopRef = null;
-      commitQueue.length = 0;
-      workerState.inFlight?.controller.abort();
-      finalController?.abort();
+      controller?.abort();
       // stop() finalizes and uploads; cancellation only releases the recorder.
       if (!finishing) {
         finishing = true;

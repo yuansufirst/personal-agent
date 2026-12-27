@@ -31,7 +31,6 @@ export interface RecordChunkEvent {
 
 export interface RecordedAudioEvent {
   audio: string;
-  tailAudio?: string;
   format?: string;
   sampleRate?: number;
   durationMs: number;
@@ -42,12 +41,9 @@ export interface NativeSpeechPlugin {
   start(options?: { language?: string }): Promise<{ mode?: string; transcript?: string }>;
   startDialog(options?: { language?: string }): Promise<{ mode?: string; transcript?: string }>;
   stop(): Promise<void>;
-  startRecording(options?: { stream?: boolean }): Promise<{
-    started?: boolean;
-    format?: string;
-    sampleRate?: number;
-    streamed?: boolean;
-  }>;
+  startRecording(options?: {
+    stream?: boolean;
+  }): Promise<{ started?: boolean; format?: string; sampleRate?: number; streamed?: boolean }>;
   stopRecording(): Promise<RecordedAudioEvent>;
   addListener(
     eventName: 'speechResult',

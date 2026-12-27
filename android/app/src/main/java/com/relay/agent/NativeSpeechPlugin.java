@@ -26,7 +26,6 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.util.ArrayList;
 
@@ -48,24 +47,20 @@ public class NativeSpeechPlugin extends Plugin {
 
     private static final int MAX_RECORD_SECONDS = 60;
     private static final int PCM_SAMPLE_RATE = 16000;
-    private static final int PCM_CHUNK_BYTES = 8000; // ~250ms at 16kHz 16-bit mono
+    private static final int PCM_CHUNK_BYTES = 5120; // 160ms @ 16kHz 16-bit mono
 
     private MediaRecorder mediaRecorder;
     private File recordFile;
     private boolean mediaRecorderStopped = false;
     private Handler amplitudeHandler;
     private Runnable amplitudeTask;
+    private AudioRecord audioRecord;
+    private Thread pcmThread;
+    private volatile boolean streamingPcm = false;
     private volatile boolean recording = false;
     private long recordStartedAt = 0L;
     private String pendingAction = null;
-
-    // Real-time PCM16 streaming recorder (used when startRecording({ stream: true }))
-    private AudioRecord pcmRecorder;
-    private Thread pcmThread;
-    private volatile boolean pcmMode = false;
-    private final Object pcmLock = new Object();
-    private ByteArrayOutputStream pcmFullBuffer;
-    private ByteArrayOutputStream pcmPendingChunk;
+    private boolean pendingStreamMode = false;
 
     @PluginMethod
     public void start(PluginCall call) {
@@ -80,12 +75,16 @@ public class NativeSpeechPlugin extends Plugin {
     @PermissionCallback
     private void audioPermissionCallback(PluginCall call) {
         String action = pendingAction;
+        boolean stream = pendingStreamMode;
         pendingAction = null;
+        pendingStreamMode = false;
         if (getPermissionState("audio") == PermissionState.GRANTED) {
-            if ("record_stream".equals(action)) {
-                startStreamingOrAacRecording(call);
-            } else if ("record".equals(action)) {
-                startAacRecording(call);
+            if ("record".equals(action)) {
+                if (stream) {
+                    startPcmStreaming(call);
+                } else {
+                    startAacRecording(call);
+                }
             } else {
                 startRecognitionInternal(call);
             }
@@ -95,26 +94,30 @@ public class NativeSpeechPlugin extends Plugin {
     }
 
     /**
-     * 录音走服务器转写：支持 stream=true 时用 AudioRecord 实时输出 16kHz PCM16 分片，
-     * 边说话边转文字；如果设备不支持 AudioRecord，则自动回退到 MediaRecorder AAC。
+     * 录音入口：
+     * - stream=true：使用 AudioRecord 实时采集 16kHz PCM16（每 160ms 推一帧），供豆包/阿里云 WebSocket 实时流式识别；
+     * - stream=false（默认）：使用 MediaRecorder 录 AAC（24kbps，约 3KB/s），走整段 /api/transcribe 兜底。
+     * 两种模式均取消停顿自动结束，由用户点击停止/发送按钮手动结束。
      */
     @PluginMethod
     public void startRecording(PluginCall call) {
-        boolean wantStream = Boolean.TRUE.equals(call.getBoolean("stream", false));
+        boolean stream = Boolean.TRUE.equals(call.getBoolean("stream", false));
         if (getPermissionState("audio") != PermissionState.GRANTED) {
-            pendingAction = wantStream ? "record_stream" : "record";
+            pendingAction = "record";
+            pendingStreamMode = stream;
             requestPermissionForAlias("audio", call, "audioPermissionCallback");
             return;
         }
-        if (wantStream) {
-            startStreamingOrAacRecording(call);
+        if (stream) {
+            startPcmStreaming(call);
         } else {
             startAacRecording(call);
         }
     }
 
-    private void startStreamingOrAacRecording(PluginCall call) {
+    private void startPcmStreaming(PluginCall call) {
         mainHandler.post(() -> {
+            Exception lastError = null;
             try {
                 destroyRecognizerLocked();
                 stopRecordingInternal();
@@ -124,13 +127,14 @@ public class NativeSpeechPlugin extends Plugin {
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT
                 );
-                if (minBuf <= 0) {
-                    startAacRecording(call);
-                    return;
-                }
-                int bufferBytes = Math.max(minBuf * 2, PCM_SAMPLE_RATE * 2 / 2); // >= 0.5s buffer
-                AudioRecord created = null;
-                for (int source : new int[] { MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC }) {
+                int bufferSize = Math.max(Math.max(minBuf, 0) * 2, PCM_CHUNK_BYTES * 4);
+
+                AudioRecord startedRecorder = null;
+                for (int source : new int[] {
+                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    MediaRecorder.AudioSource.MIC
+                }) {
                     AudioRecord candidate = null;
                     try {
                         candidate = new AudioRecord(
@@ -138,44 +142,85 @@ public class NativeSpeechPlugin extends Plugin {
                             PCM_SAMPLE_RATE,
                             AudioFormat.CHANNEL_IN_MONO,
                             AudioFormat.ENCODING_PCM_16BIT,
-                            bufferBytes
+                            bufferSize
                         );
-                        if (candidate.getState() == AudioRecord.STATE_INITIALIZED) {
-                            candidate.startRecording();
-                            if (candidate.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
-                                created = candidate;
-                                break;
-                            }
+                        if (candidate.getState() != AudioRecord.STATE_INITIALIZED) {
+                            candidate.release();
+                            candidate = null;
+                            continue;
                         }
-                        candidate.release();
+                        candidate.startRecording();
+                        if (candidate.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
+                            candidate.release();
+                            candidate = null;
+                            continue;
+                        }
+                        startedRecorder = candidate;
+                        break;
                     } catch (SecurityException e) {
                         if (candidate != null) {
                             try { candidate.release(); } catch (Exception ignored) {}
                         }
                         throw e;
-                    } catch (Exception ignored) {
+                    } catch (Exception e) {
+                        lastError = e;
                         if (candidate != null) {
-                            try { candidate.release(); } catch (Exception ignored2) {}
+                            try { candidate.release(); } catch (Exception ignored) {}
                         }
                     }
                 }
 
-                if (created == null) {
-                    startAacRecording(call);
-                    return;
+                if (startedRecorder == null) {
+                    throw lastError != null ? lastError : new IllegalStateException("AudioRecord 初始化失败");
                 }
 
-                synchronized (pcmLock) {
-                    pcmFullBuffer = new ByteArrayOutputStream(PCM_SAMPLE_RATE * 2 * 4);
-                    pcmPendingChunk = new ByteArrayOutputStream(PCM_CHUNK_BYTES * 2);
-                }
-                pcmRecorder = created;
-                pcmMode = true;
+                final AudioRecord activeRecorder = startedRecorder;
+                audioRecord = activeRecorder;
+                streamingPcm = true;
                 recording = true;
                 recordStartedAt = System.currentTimeMillis();
 
-                final AudioRecord activeRecorder = created;
-                pcmThread = new Thread(() -> runPcmCaptureLoop(activeRecorder), "relay-pcm-capture");
+                pcmThread = new Thread(() -> {
+                    byte[] chunkBuf = new byte[PCM_CHUNK_BYTES];
+                    while (recording && streamingPcm && audioRecord == activeRecorder) {
+                        int filled = 0;
+                        while (filled < PCM_CHUNK_BYTES && recording && streamingPcm) {
+                            int n = activeRecorder.read(chunkBuf, filled, PCM_CHUNK_BYTES - filled);
+                            if (n <= 0) break;
+                            filled += n;
+                        }
+                        if (filled <= 0) continue;
+
+                        long sumSq = 0L;
+                        int samples = filled / 2;
+                        for (int i = 0; i + 1 < filled; i += 2) {
+                            short s = (short) ((chunkBuf[i] & 0xff) | (chunkBuf[i + 1] << 8));
+                            sumSq += (long) s * s;
+                        }
+                        double rms = samples > 0 ? Math.sqrt((double) sumSq / samples) : 0.0;
+                        JSObject lvl = new JSObject();
+                        lvl.put("level", Math.min(1.0, rms / 6500.0));
+                        notifyListeners("recordLevel", lvl);
+
+                        byte[] sendBytes = filled == PCM_CHUNK_BYTES
+                            ? chunkBuf
+                            : java.util.Arrays.copyOf(chunkBuf, filled);
+                        long elapsed = System.currentTimeMillis() - recordStartedAt;
+                        JSObject chunk = new JSObject();
+                        chunk.put("audio", Base64.encodeToString(sendBytes, Base64.NO_WRAP));
+                        chunk.put("sampleRate", PCM_SAMPLE_RATE);
+                        chunk.put("durationMs", elapsed);
+                        notifyListeners("recordChunk", chunk);
+
+                        if (elapsed > MAX_RECORD_SECONDS * 1000L) {
+                            recording = false;
+                            JSObject autoPayload = new JSObject();
+                            autoPayload.put("durationMs", elapsed);
+                            notifyListeners("recordAutoStop", autoPayload);
+                            break;
+                        }
+                    }
+                }, "relay-pcm-stream");
                 pcmThread.start();
 
                 JSObject res = new JSObject();
@@ -184,105 +229,12 @@ public class NativeSpeechPlugin extends Plugin {
                 res.put("sampleRate", PCM_SAMPLE_RATE);
                 res.put("streamed", true);
                 call.resolve(res);
-            } catch (SecurityException e) {
-                stopRecordingInternal();
-                call.reject("未授予麦克风权限，请在系统设置中允许 Relay 使用麦克风", "AUDIO_PERMISSION_DENIED");
             } catch (Exception e) {
                 stopRecordingInternal();
-                startAacRecording(call);
+                call.reject("流式录音启动失败：" + e.getMessage()
+                    + "（请检查系统麦克风总开关，以及是否被通话或其他应用占用）", "AUDIO_CAPTURE_FAILED");
             }
         });
-    }
-
-    private void runPcmCaptureLoop(AudioRecord activeRecorder) {
-        short[] frame = new short[1600]; // 100ms at 16kHz
-        byte[] byteBuf = new byte[frame.length * 2];
-        boolean speechSeen = false;
-        long silenceSince = 0L;
-        final long startedAt = recordStartedAt;
-
-        while (recording) {
-            int read;
-            try {
-                read = activeRecorder.read(frame, 0, frame.length);
-            } catch (Exception e) {
-                break;
-            }
-            if (read <= 0) {
-                if (!recording) break;
-                continue;
-            }
-
-            double sumSq = 0.0;
-            for (int i = 0; i < read; i++) {
-                short s = frame[i];
-                sumSq += (double) s * (double) s;
-                byteBuf[i * 2] = (byte) (s & 0xff);
-                byteBuf[i * 2 + 1] = (byte) ((s >>> 8) & 0xff);
-            }
-            double rms = Math.sqrt(sumSq / read) / 32768.0;
-            double level = Math.min(1.0, rms * 6.0);
-
-            byte[] chunkToEmit = null;
-            int bytesLen = read * 2;
-            synchronized (pcmLock) {
-                if (pcmFullBuffer != null) {
-                    pcmFullBuffer.write(byteBuf, 0, bytesLen);
-                }
-                if (pcmPendingChunk != null) {
-                    pcmPendingChunk.write(byteBuf, 0, bytesLen);
-                    if (pcmPendingChunk.size() >= PCM_CHUNK_BYTES) {
-                        chunkToEmit = pcmPendingChunk.toByteArray();
-                        pcmPendingChunk.reset();
-                    }
-                }
-            }
-
-            final double finalLevel = level;
-            final byte[] finalChunk = chunkToEmit;
-            mainHandler.post(() -> {
-                if (!recording) return;
-                JSObject lvl = new JSObject();
-                lvl.put("level", finalLevel);
-                notifyListeners("recordLevel", lvl);
-                if (finalChunk != null && finalChunk.length > 0) {
-                    JSObject chunkPayload = new JSObject();
-                    chunkPayload.put("audio", Base64.encodeToString(finalChunk, Base64.NO_WRAP));
-                    chunkPayload.put("sampleRate", PCM_SAMPLE_RATE);
-                    chunkPayload.put("durationMs", (finalChunk.length / 2) * 1000 / PCM_SAMPLE_RATE);
-                    notifyListeners("recordChunk", chunkPayload);
-                }
-            });
-
-            long now = System.currentTimeMillis();
-            if (rms >= 0.018) {
-                speechSeen = true;
-                silenceSince = 0L;
-            } else if (speechSeen && silenceSince == 0L) {
-                silenceSince = now;
-            }
-
-            boolean tooLong = now - startedAt > MAX_RECORD_SECONDS * 1000L;
-            boolean silentEnd = speechSeen
-                && now - startedAt > 1800L
-                && silenceSince > 0L
-                && now - silenceSince > 2600L;
-            if (tooLong || silentEnd) {
-                final long durationMs = now - startedAt;
-                recording = false;
-                try {
-                    activeRecorder.stop();
-                } catch (Exception ignored) {
-                    // ignore
-                }
-                mainHandler.post(() -> {
-                    JSObject payload = new JSObject();
-                    payload.put("durationMs", durationMs);
-                    notifyListeners("recordAutoStop", payload);
-                });
-                break;
-            }
-        }
     }
 
     private void startAacRecording(PluginCall call) {
@@ -340,8 +292,6 @@ public class NativeSpeechPlugin extends Plugin {
         stopAmplitudePolling();
         amplitudeHandler = new Handler(Looper.getMainLooper());
         final long startedAt = System.currentTimeMillis();
-        final boolean[] speechSeen = { false };
-        final long[] silenceSince = { 0L };
         amplitudeTask = new Runnable() {
             @Override
             public void run() {
@@ -356,18 +306,9 @@ public class NativeSpeechPlugin extends Plugin {
                 JSObject payload = new JSObject();
                 payload.put("level", Math.min(1.0, amplitude / 12000.0));
                 notifyListeners("recordLevel", payload);
-                if (amplitude > 2500) {
-                    speechSeen[0] = true;
-                    silenceSince[0] = 0L;
-                } else if (speechSeen[0] && silenceSince[0] == 0L) {
-                    silenceSince[0] = now;
-                }
+                // Do not auto-stop on speech pauses; only enforce the 60s safety cap.
                 boolean tooLong = now - startedAt > MAX_RECORD_SECONDS * 1000L;
-                boolean silentEnd = speechSeen[0]
-                    && now - startedAt > 1500L
-                    && silenceSince[0] > 0L
-                    && now - silenceSince[0] > 1500L;
-                if (tooLong || silentEnd) {
+                if (tooLong) {
                     autoStopRecording();
                     return;
                 }
@@ -408,48 +349,11 @@ public class NativeSpeechPlugin extends Plugin {
     public void stopRecording(PluginCall call) {
         mainHandler.post(() -> {
             try {
-                if (pcmMode) {
-                    recording = false;
-                    AudioRecord rec = pcmRecorder;
-                    pcmRecorder = null;
-                    if (rec != null) {
-                        try {
-                            if (rec.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
-                                rec.stop();
-                            }
-                        } catch (Exception ignored) {}
-                        try {
-                            rec.release();
-                        } catch (Exception ignored) {}
-                    }
-                    Thread t = pcmThread;
-                    pcmThread = null;
-                    if (t != null) {
-                        try {
-                            t.join(450);
-                        } catch (InterruptedException ignored) {
-                            Thread.currentThread().interrupt();
-                        }
-                    }
-                    byte[] fullData;
-                    byte[] tailData;
-                    synchronized (pcmLock) {
-                        fullData = pcmFullBuffer != null ? pcmFullBuffer.toByteArray() : new byte[0];
-                        tailData = pcmPendingChunk != null ? pcmPendingChunk.toByteArray() : new byte[0];
-                        pcmFullBuffer = null;
-                        pcmPendingChunk = null;
-                    }
-                    pcmMode = false;
-                    if (fullData.length == 0) {
-                        call.reject("没有录到声音，请重试");
-                        return;
-                    }
-                    long durationMs = (fullData.length / 2L) * 1000L / PCM_SAMPLE_RATE;
+                if (streamingPcm || audioRecord != null) {
+                    long durationMs = recordStartedAt > 0L ? System.currentTimeMillis() - recordStartedAt : 0L;
+                    stopPcmRecorderLocked();
                     JSObject res = new JSObject();
-                    res.put("audio", Base64.encodeToString(fullData, Base64.NO_WRAP));
-                    if (tailData.length > 0) {
-                        res.put("tailAudio", Base64.encodeToString(tailData, Base64.NO_WRAP));
-                    }
+                    res.put("audio", "");
                     res.put("format", "pcm16");
                     res.put("sampleRate", PCM_SAMPLE_RATE);
                     res.put("durationMs", durationMs);
@@ -457,7 +361,6 @@ public class NativeSpeechPlugin extends Plugin {
                     call.resolve(res);
                     return;
                 }
-
                 recording = false;
                 stopAmplitudePolling();
                 if (mediaRecorder != null) {
@@ -510,34 +413,39 @@ public class NativeSpeechPlugin extends Plugin {
         });
     }
 
-    private void stopRecordingInternal() {
+    private void stopPcmRecorderLocked() {
         recording = false;
-        stopAmplitudePolling();
-        if (pcmRecorder != null) {
+        streamingPcm = false;
+        AudioRecord rec = audioRecord;
+        audioRecord = null;
+        if (rec != null) {
             try {
-                if (pcmRecorder.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
-                    pcmRecorder.stop();
-                }
-            } catch (Exception ignored) {}
-            try {
-                pcmRecorder.release();
-            } catch (Exception ignored) {}
-            pcmRecorder = null;
+                rec.stop();
+            } catch (Exception ignored) {
+                // ignore
+            }
         }
-        if (pcmThread != null) {
+        Thread worker = pcmThread;
+        pcmThread = null;
+        if (worker != null && worker != Thread.currentThread()) {
             try {
-                pcmThread.join(250);
+                worker.join(250);
             } catch (InterruptedException ignored) {
                 Thread.currentThread().interrupt();
             }
-            pcmThread = null;
         }
-        synchronized (pcmLock) {
-            pcmFullBuffer = null;
-            pcmPendingChunk = null;
+        if (rec != null) {
+            try {
+                rec.release();
+            } catch (Exception ignored) {
+                // ignore
+            }
         }
-        pcmMode = false;
+    }
 
+    private void stopRecordingInternal() {
+        stopPcmRecorderLocked();
+        stopAmplitudePolling();
         if (mediaRecorder != null) {
             try {
                 if (!mediaRecorderStopped) {

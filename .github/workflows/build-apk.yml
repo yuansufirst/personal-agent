@@ -41,6 +41,7 @@ jobs:
         run: |
           npm run lint
           npm run test:voice
+          npx tsx --test tests/asrStreamServer.test.ts
           npm run test:questions
           npm run test:sessions
           npm run test:receipts
@@ -52,16 +53,31 @@ jobs:
           CAPACITOR_BUILD=1 VITE_BASE=/ npm run build
           npx cap sync android
 
+      - name: Prepare persistent APK signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/ci-signing.keystore
+            echo "ANDROID_KEYSTORE_PATH=ci-signing.keystore" >> "$GITHUB_ENV"
+          fi
+
       - name: Build installable Android APK
         working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
+          export RELAY_VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
           set +e
           ./gradlew clean testDebugUnitTest assembleDebug > ../build.log 2>&1
           rc=$?
           tail -80 ../build.log || true
           if [ $rc -ne 0 ]; then exit $rc; fi
           cp app/build/outputs/apk/debug/app-debug.apk ../Relay-android.apk
+          keytool -printcert -jarfile ../Relay-android.apk | grep -E "Owner:|SHA256:" || true
 
       - name: Publish build log when it fails
         if: failure()

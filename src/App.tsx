@@ -1956,6 +1956,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
       },
       {
         serverUrl: config.serverUrl,
+        token: config.token,
         onBusyChange: (busy) => {
           if (run !== inPlaceVoiceRunRef.current) return;
           if (inPlaceDiscardRef.current) {
@@ -1977,6 +1978,15 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
     }
   };
 
+  const handleStopInPlaceVoice = () => {
+    inPlaceDiscardRef.current = false;
+    inPlaceAutoSendRef.current = false;
+    if (inPlaceListening) {
+      inPlaceSpeechRef.current?.stop();
+      setInPlaceListening(false);
+    }
+  };
+
   const handleConfirmSendInPlaceVoice = () => {
     inPlaceDiscardRef.current = false;
     inPlaceAutoSendRef.current = true;
@@ -1990,7 +2000,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
   };
 
   const handleTapAvatarInPlace = () => {
-    if (inPlaceListening || inPlaceTranscribing) {
+    if (inPlaceListening || inPlaceTranscribing || inPlaceTranscriptRef.current.trim()) {
       handleCancelInPlaceVoice();
     } else {
       void handleStartInPlaceVoice();
@@ -2531,7 +2541,8 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
       onClose={isDrawer ? () => setDrawerOpen(false) : undefined}
       footer={<PWAInstallButton compact/>}/>
   );
-  const isInPlaceVoiceActive = inPlaceListening || inPlaceTranscribing;
+  const isInPlaceVoiceActive =
+    inPlaceListening || inPlaceTranscribing || Boolean(inPlaceTranscript.trim());
 
   return (
     <div className="board-backdrop flex h-dvh flex-col overflow-hidden text-[var(--relay-text)] lg:flex-row">
@@ -2743,6 +2754,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
           formattedTime={formattedInPlaceTime}
           transcript={inPlaceTranscript}
           onCancel={handleCancelInPlaceVoice}
+          onStop={handleStopInPlaceVoice}
           onConfirmSend={handleConfirmSendInPlaceVoice}
           miniReply={inPlaceMiniReply}
           onDismissMiniReply={() => setInPlaceMiniReplyPrompt(null)}

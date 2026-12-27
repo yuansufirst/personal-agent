@@ -1088,6 +1088,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
             if (voiceAutoSendRef.current && combined.trim()) {
               voiceAutoSendRef.current = false;
               dispatchMessageText(combined);
+            } else if (combined.trim()) {
+              window.requestAnimationFrame(() => textareaRef.current?.focus());
             }
           }
         },
@@ -1107,6 +1109,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       },
       {
         serverUrl: config.serverUrl,
+        token: config.token,
         onBusyChange: (busy) => {
           if (run !== voiceRunRef.current) return;
           if (voiceDiscardRef.current) {
@@ -1139,6 +1142,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setVoiceSeconds(0);
     latestInputRef.current = voiceBaseInputRef.current;
     setInput(voiceBaseInputRef.current);
+  };
+
+  const handleStopVoice = () => {
+    voiceDiscardRef.current = false;
+    voiceAutoSendRef.current = false;
+    if (listening) {
+      speechSessionRef.current?.stop();
+      setListening(false);
+    }
   };
 
   const handleConfirmSendVoice = () => {
@@ -1295,12 +1307,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   {transcribing ? (
                     <>
                       <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#0E8AA6] dark:text-[#38BDF8]" />
-                      <span>整理收尾中…</span>
+                      <span>正在转文字…</span>
                     </>
                   ) : (
                     <>
                       <span className="relay-voice-live-dot" aria-hidden="true" />
-                      <span>{input.trim() ? '实时转写中' : '正在聆听，边说边转文字…'}</span>
+                      <span>
+                        {input.trim() ? '实时识别中，说完点停止' : '正在录音，说完后点停止按钮转文字'}
+                      </span>
                     </>
                   )}
                 </div>
@@ -1626,7 +1640,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
           {/* Floating Muse Capsule Composer: Normal Message Mode vs Voice Recording Bar */}
           {isVoiceMode ? (
-            <div className="chat-composer-glass flex min-h-[58px] items-center gap-2.5 rounded-full px-3.5 py-2">
+            <div className="chat-composer-glass flex min-h-[58px] items-center gap-2 rounded-full px-3 py-2">
               {/* Trash / Cancel Recording */}
               <button
                 type="button"
@@ -1643,7 +1657,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
               </span>
 
               {/* Live Animated Waveform Bars + Trailing Dots */}
-              <div className="flex flex-1 items-center justify-center gap-[3px] overflow-hidden px-1">
+              <div className="flex min-w-0 flex-1 items-center justify-center gap-[3px] overflow-hidden px-1">
                 {[10, 14, 18, 22, 16, 24, 20, 14, 18, 12, 15, 10].map((h, idx) => (
                   <span
                     key={`bar-${idx}`}
@@ -1656,7 +1670,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     }`}
                   />
                 ))}
-                {Array.from({ length: 12 }).map((_, idx) => (
+                {Array.from({ length: 8 }).map((_, idx) => (
                   <span
                     key={`dot-${idx}`}
                     className="h-[2.5px] w-[2.5px] shrink-0 rounded-full bg-zinc-400/80 dark:bg-zinc-500"
@@ -1664,7 +1678,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 ))}
               </div>
 
-              {transcribing && (
+              {listening ? (
+                <button
+                  type="button"
+                  onClick={handleStopVoice}
+                  aria-label="停止录音并转文字"
+                  className="flex h-9 shrink-0 items-center gap-1.5 rounded-full bg-zinc-900 px-3 text-[12px] font-medium text-white transition-all hover:bg-zinc-800 active:scale-95 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200"
+                >
+                  <Stop weight="fill" className="h-3 w-3" />
+                  <span>停止</span>
+                </button>
+              ) : (
                 <Loader2 className="h-4 w-4 shrink-0 animate-spin text-zinc-500 dark:text-zinc-400" />
               )}
 
@@ -1672,8 +1696,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
               <button
                 type="button"
                 onClick={handleConfirmSendVoice}
+                disabled={transcribing}
                 aria-label="完成并发送语音"
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#CFEBF4] text-[#0B5A70] transition-all hover:bg-[#BBE3F0] active:scale-95 dark:bg-[#173B4B] dark:text-[#7CD6EC] dark:hover:bg-[#1F4C60]"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#CFEBF4] text-[#0B5A70] transition-all hover:bg-[#BBE3F0] active:scale-95 disabled:opacity-50 dark:bg-[#173B4B] dark:text-[#7CD6EC] dark:hover:bg-[#1F4C60]"
               >
                 <ArrowUp weight="bold" className="h-[18px] w-[18px]" />
               </button>
