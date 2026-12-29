@@ -3961,7 +3961,7 @@ export function streamDshMuxReply(
           : config.sessionId?.trim() || sessionCache.get(cacheKey) || loadStoredSession(cacheKey) || '';
 
         if (!sessionId) {
-          const createRequests: Array<Record<string, unknown>> = [
+          const createRequests: Array<Record<string, unknown>> = config.appProject ? [{cwd:'/root/ws/app'}] : [
             { cwd: '/root/.dsh/im' },
             { workspaceId: config.workspace.trim() || undefined },
           ];

@@ -49,6 +49,7 @@ import { streamAgentReply } from './services/agentClient';
 import { buildInlineCardsShowcaseMessage } from './services/cardProtocol';
 import {
   cancelDshSession,
+  callDshHttpUnary,
   fetchDshSessionState,
   followDshSessionLive,
   listDshSessions,
@@ -360,7 +361,6 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
   const activeSensitiveConfirm = sensitiveConfirmQueue[0] ?? null;
 
   // Sidebar session helpers
-  const [sidebarSearch, setSidebarSearch] = useState('');
   const [sidebarBindInput, setSidebarBindInput] = useState('');
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
@@ -473,15 +473,20 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
   }, [config.mode, config.serverUrl, config.wsEndpoint, config.workspace]);
   useEffect(() => { questionClientRef.current?.setSession(questionSessionId); }, [questionSessionId]);
 
-  const filteredSidebarSessions = useMemo(() => {
-    const q = sidebarSearch.trim().toLowerCase();
-    if (!q) return sessions;
-    return sessions.filter(
-      (s) =>
-        s.title.toLowerCase().includes(q) ||
-        (s.remoteSessionId && s.remoteSessionId.toLowerCase().includes(q))
-    );
-  }, [sessions, sidebarSearch]);
+  const [homeRoute, setHomeRoute] = useState<{server:string; main:string; sessions:string[]} | null>(null);
+  const route = config.mode === 'dsh-bridge' && homeRoute?.server === config.serverUrl ? homeRoute : null;
+  useEffect(() => {
+    if (config.mode !== 'dsh-bridge' || !config.serverUrl) return;
+    const controller = new AbortController();
+    void callDshHttpUnary(config, 'xiaojing/route', {}, controller.signal, 6000).then(raw => {
+      const data = raw as { main?: string; sessions?: string[] };
+      if (!controller.signal.aborted && data?.main && Array.isArray(data.sessions)
+          && data.sessions.includes(data.main) && data.sessions.every(id => typeof id === 'string' && /^session-[a-f0-9-]{36}$/.test(id))) {
+        setHomeRoute({server:config.serverUrl, main:data.main, sessions:data.sessions});
+      }
+    }).catch(() => { if (!controller.signal.aborted) setHomeRoute(null); });
+    return () => controller.abort();
+  }, [config.mode, config.serverUrl, config.token, drawerOpen, activeSession.remoteSessionId]);
 
   useEffect(() => {
     if (activeSession.id !== activeSessionId) {
@@ -1543,7 +1548,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
 
     const effectiveConfig: ConnectionConfig =
       config.mode === 'dsh-bridge'
-        ? { ...config, sessionId: currentRemoteId || '' }
+        ? { ...config, sessionId: currentRemoteId || '', ...(route && !currentRemoteId ? {appProject:true} : {}) }
         : config;
 
     let receivedReplyReceipt = false;
@@ -2536,6 +2541,20 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
   };
   const renderSidebarContent = (isDrawer: boolean) => (
     <NavigationMenu activeTab={activeTab} activeSection={spaceSubTab} onNavigate={navigatePage}
+      conversations={route && <nav aria-label="会话">
+        <button type="button" className="relay-menu-row" aria-current={activeTab==='chat' && activeSession.remoteSessionId===route.main?'page':undefined}
+          onClick={()=>void handleBindSessionId(route.main)}>小鲸 · 主会话</button>
+        <button type="button" className="relay-menu-row" disabled={isStreaming || isLoadingHistory || !!stoppingSessionId}
+          onClick={handleNewSession}>＋ 新建会话</button>
+        {route.sessions.filter(id=>id!==route.main).map(id=>{
+          const title = sessions.find(s=>s.remoteSessionId===id || s.id===id)?.title;
+          return <button key={id} type="button" className="relay-menu-row"
+            aria-current={activeTab==='chat' && activeSession.remoteSessionId===id?'page':undefined}
+            onClick={()=>void handleBindSessionId(id)}>
+            <span className="truncate">{title && !title.startsWith('会话 session-') ? title : '项目 '+id.slice(8,16)}</span>
+          </button>;
+        })}
+      </nav>}
       name={agentProfile.name} avatar={avatarSrc}
       onSettings={() => { setDrawerOpen(false); setSettingsOpen(true); }}
       onClose={isDrawer ? () => setDrawerOpen(false) : undefined}

@@ -464,9 +464,23 @@ export async function createCognitionEngine({
     if (state.decisions.length > 300) state.decisions.length = 300;
   }
 
+  // Only an authenticated, fresh task snapshot can authorize one attempt.
+  const approvals = new Map();
+  function approvalView(t) {
+    if (t.status !== 'awaiting_confirm' || t.action_scope !== 'external_confirm' || state.mode==='shadow') return t;
+    const snapshot = JSON.stringify(t);
+    let entry = approvals.get(t.task_id);
+    if (!entry || entry.snapshot !== snapshot || entry.until <= nowFn()) {
+      entry = {snapshot, version:randomUUID(), until:nowFn()+600000};
+      approvals.set(t.task_id,entry);
+      if(approvals.size>500) approvals.delete(approvals.keys().next().value);
+    }
+    return {...t, confirmationVersion:entry.version, confirmationExpiresAt:entry.until};
+  }
+
   function findActiveTaskByDedupe(dedupeKey) {
     return state.tasks.find(
-      t => t.dedupe_key === dedupeKey && t.status !== 'done' && t.status !== 'dismissed',
+      t => t.dedupe_key === dedupeKey && !['done','dismissed','notified'].includes(t.status),
     );
   }
 
@@ -534,6 +548,8 @@ export async function createCognitionEngine({
       return { sent: false, reason: 'status_not_notifiable' };
     }
 
+    if(task.status==='awaiting_confirm' && task.confirmation_notified_at)
+      return {sent:false,reason:'already_requested'};
     // Check notify window
     if (task.due_at) {
       const notifyWindowStart = task.due_at - (task.notify_before_hours || 2) * 3600_000;
@@ -562,7 +578,8 @@ export async function createCognitionEngine({
 
     try {
       await sendNotification({ message, task: { ...task }, result: task.result ?? null });
-      task.status = 'notified';
+      if(task.status==='awaiting_confirm') task.confirmation_notified_at=now;
+      else task.status='notified';
       task.notified_at = now;
       task.updated_at = now;
       state.topicLastNotifiedAt[task.dedupe_key] = now;
@@ -591,7 +608,7 @@ export async function createCognitionEngine({
         return null;
       }
 
-      const activeTasks = state.tasks.filter(t => t.status !== 'done' && t.status !== 'dismissed');
+      const activeTasks = state.tasks.filter(t => !['done','dismissed','notified'].includes(t.status));
       const waitingClues = state.waitingClues.filter(w => now - w.updated_at <= waitClueTtlMs);
       const feedbackHints = state.muteRules.slice(0, 20).map(r => ({
         package_name: r.package_name || '',
@@ -687,6 +704,8 @@ export async function createCognitionEngine({
             existing.status = 'awaiting_confirm';
             existing.result = null;
           }
+          delete existing.confirmation_notified_at;
+          approvals.delete(existing.task_id);
           existing.goal = verdict.task.goal;
           if (verdict.task.due_at) existing.due_at = verdict.task.due_at;
           if (verdict.task.urgency === 'high') existing.urgency = 'high';
@@ -934,7 +953,7 @@ export async function createCognitionEngine({
       }
 
       if (path === '/api/cognition/decisions' && request.method === 'GET') {
-        const limit = clampNumber(url.searchParams.get('limit'), 1, 200, 50);
+        const limit = clampNumber(url.searchParams.get('limit') ?? 50, 1, 200, 50);
         reply(response, 200, {
           ok: true,
           mode: state.mode,
@@ -945,11 +964,12 @@ export async function createCognitionEngine({
       }
 
       if (path === '/api/cognition/tasks' && request.method === 'GET') {
-        const limit = clampNumber(url.searchParams.get('limit'), 1, 200, 50);
+        const limit = clampNumber(url.searchParams.get('limit') ?? 50, 1, 200, 50);
         const statusFilter = url.searchParams.get('status') || '';
         const items = state.tasks
-          .filter(t => !statusFilter || t.status === statusFilter)
-          .slice(0, limit);
+           .filter(t => !statusFilter || t.status === statusFilter)
+          .slice(0, limit).map(approvalView);
+        response.setHeader('Cache-Control','no-store');
         reply(response, 200, { ok: true, count: items.length, items });
         return true;
       }
@@ -1038,11 +1058,21 @@ export async function createCognitionEngine({
         const outcome = await serialize(async () => {
           const task = state.tasks.find(t => t.task_id === taskId);
           if (!task) return { found: false };
+          const grant = approvals.get(taskId);
+          if (state.mode==='shadow' || task.status!=='awaiting_confirm' ||
+              task.action_scope!=='external_confirm' || !grant ||
+              grant.version!==body.confirmationVersion || grant.until<=nowFn() ||
+              grant.snapshot!==JSON.stringify(task)) return {found:true, conflict:true};
+          approvals.delete(taskId);
           const exec = await executeTaskPreparation(task, { userConfirmed: true });
           return { found: true, task, exec };
         });
         if (!outcome.found) {
           reply(response, 404, { ok: false, error: 'task not found' });
+          return true;
+        }
+        if(outcome.conflict){
+          reply(response,409,{ok:false,error:'confirmation stale or not applicable; review current task'});
           return true;
         }
         reply(response, 200, { ok: true, task: outcome.task, execution: outcome.exec });

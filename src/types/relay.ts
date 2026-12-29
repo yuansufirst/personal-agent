@@ -92,6 +92,8 @@ export interface ConnectionConfig {
   token: string;
   model: string;
   workspace: string;
+  /** Ephemeral flag for creating a project on a server advertising the main route. */
+  appProject?: boolean;
   rpcMethod?: string;
   sessionId?: string;
   ntfyUrl: string;

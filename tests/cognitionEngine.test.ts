@@ -200,10 +200,10 @@ test('P2 events-api connects cleanly into P3 debounce batching and stays isolate
 test('permission grading: read_and_draft runs silently while external_confirm requires explicit user confirmation', async () => {
   const mainAgentCalls: any[] = [];
   const memorySaves: any[] = [];
-  let step = 0;
+  let step = 0; let clock=Date.now();
 
   const cognition = await createCognitionEngine({
-    directory,
+    directory, nowFn:()=>clock,
     authorize: async () => true,
     mode: 'silent_act',
     debounceMs: 0,
@@ -272,12 +272,25 @@ test('permission grading: read_and_draft runs silently while external_confirm re
     const confirmTask = tasksBody.items.find((t: any) => t.dedupe_key === 'reply_advisor_email');
     assert.equal(confirmTask.status, 'awaiting_confirm');
 
-    // Explicit user confirmation executes external_confirm task
-    const confirmRes = await fetch(http.base + '/api/cognition/tasks/confirm', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ taskId: confirmTask.task_id }),
+
+    const confirm=(task:any,version:any)=>fetch(http.base + '/api/cognition/tasks/confirm',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({taskId:task.task_id,confirmationVersion:version})
     });
+    assert.equal((await confirm(confirmTask,undefined)).status,409);
+    assert.equal((await confirm(confirmTask,'stale')).status,409);
+    assert.equal((await confirm(tasksBody.items.find((t:any)=>t.action_scope==='read_and_draft'),confirmTask.confirmationVersion)).status,409);
+    clock+=601000;
+    assert.equal((await confirm(confirmTask,confirmTask.confirmationVersion)).status,409);
+    const refreshed=(await (await fetch(http.base+'/api/cognition/tasks')).json() as any).items.find((t:any)=>t.task_id===confirmTask.task_id);
+    assert.equal(mainAgentCalls.length,1);
+    cognition.enqueueEvent(makeEvent('4',{payload:{package_name:'com.tencent.mm',app:'微信',title:'邮件提醒',content:'另有一封邮件'}}));
+    await cognition.flushPendingBatches();
+    assert.equal((await confirm(refreshed,refreshed.confirmationVersion)).status,409);
+    const latest=(await (await fetch(http.base+'/api/cognition/tasks')).json() as any).items.find((t:any)=>t.task_id===confirmTask.task_id);
+    const confirmRes=await confirm(latest,latest.confirmationVersion);
+    assert.equal((await confirm(latest,latest.confirmationVersion)).status,409);
+    assert.equal((await confirm(refreshed,refreshed.confirmationVersion)).status,409);
     assert.equal(confirmRes.status, 200);
     assert.equal(mainAgentCalls.length, 2);
     assert.equal(mainAgentCalls[1].permission, 'external_confirm');

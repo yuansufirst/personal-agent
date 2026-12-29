@@ -29,7 +29,8 @@ export function PrimaryNavigation({ activeTab, onNavigate }: Pick<Props,'activeT
     </button>)}
   </nav>;
 }
-export function NavigationMenu({activeTab,activeSection,onNavigate,name,avatar,onSettings,onClose,footer}:Props & {
+export function NavigationMenu({activeTab,activeSection,onNavigate,name,avatar,onSettings,onClose,footer,conversations}:Props & {
+  conversations?:React.ReactNode;
   name:string; avatar:string; onSettings:()=>void; onClose?:()=>void; footer?:React.ReactNode;
 }) {
   const menu = useRef<HTMLDivElement>(null);
@@ -52,7 +53,7 @@ export function NavigationMenu({activeTab,activeSection,onNavigate,name,avatar,o
     }
   }}>
     <header><button type="button" className="relay-menu-profile" onClick={onSettings}><img src={avatar} alt=""/><strong>{name}</strong></button>{onClose&&<button type="button" className="relay-icon-button" aria-label="关闭菜单" onClick={onClose}><X/></button>}</header>
-    <div className="relay-menu-scroll"><nav aria-label="主要页面">{primary.map(({tab,label,Icon})=><button key={tab} type="button" className="relay-menu-row" aria-current={activeTab===tab?'page':undefined} onClick={()=>onNavigate(tab)}><Icon active={activeTab===tab}/><span>{label}</span></button>)}</nav>
+    <div className="relay-menu-scroll">{conversations}<nav aria-label="主要页面">{primary.map(({tab,label,Icon})=><button key={tab} type="button" className="relay-menu-row" aria-current={activeTab===tab?'page':undefined} onClick={()=>onNavigate(tab)}><Icon active={activeTab===tab}/><span>{label}</span></button>)}</nav>
       <nav aria-label="资料与记录"><h2>资料与记录</h2>{rows(secondary)}</nav>
     </div>
     <footer><button type="button" className="relay-menu-row" onClick={onSettings}><Settings2/><span>设置</span></button>{footer}</footer>

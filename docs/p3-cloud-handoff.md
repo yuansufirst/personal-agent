@@ -120,7 +120,7 @@ if (await cognition.handler(request, response)) return;
 | `/api/cognition/tasks?status=&limit=50` | `GET` | 查看主动任务列表、状态（`pending` / `preparing` / `ready` / `awaiting_confirm` / `notified` / `done` / `dismissed`）及主 Agent 返回结果 |
 | `/api/cognition/mode` | `POST` | 切换模式：`{"mode":"shadow" \| "silent_act" \| "active"}` |
 | `/api/cognition/feedback` | `POST` | 提交反馈：`{"rating":"useful" \| "mute_similar" \| "dismiss","taskId?":"tsk_...","muteRule?":{"package_name?":"...","keyword?":"..."}}` |
-| `/api/cognition/tasks/confirm` | `POST` | 显式批准一条 `external_confirm` 任务并立即触发执行：`{"taskId":"tsk_..."}` |
+| `/api/cognition/tasks/confirm` | `POST` | 仅在用户查看并批准当前任务后提交 `{"taskId":"tsk_...","confirmationVersion":"..."}`。版本取自任务列表，最长有效 10 分钟。 |
 | `/api/cognition/tasks/dismiss` | `POST` | 忽略/关闭一条任务：`{"taskId":"tsk_..."}` |
 | `/api/cognition/tick` | `POST` | 手动刷新防抖队列并执行一次巡检（便于联调或外接 cron） |
 
@@ -141,7 +141,7 @@ if (await cognition.handler(request, response)) return;
 
 ### 第三阶段：`active` 完整闭环模式
 1. 确认主 Agent 执行稳定后，切到 `{"mode":"active"}`。
-2. 验证 QQ Bot 能按同主题冷却规则发出克制的轻提醒；高风险 `external_confirm` 任务仅在 `POST /api/cognition/tasks/confirm` 后才执行。
+2. 验证 QQ Bot 能按同主题冷却规则发出克制的轻提醒。仅处于 `awaiting_confirm` 的 `external_confirm` 任务可以确认。列表提供 `confirmationExpiresAt`（毫秒时间戳）。版本只允许一次执行尝试，任务内容变化、超时或服务重启后需要重新查看并征得用户确认。收到 HTTP 409 时禁止静默重试。确认本身并不代替调用方鉴权，也不约束外部工具执行的具体参数。
 
 ---
 
