@@ -5,7 +5,9 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
+import { parseMainRoute, refreshMain, type MainRoute } from './services/mainRefresh';
 import {
+  RefreshCw,
   Check,
   Pencil,
   Search,
@@ -473,20 +475,21 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
   }, [config.mode, config.serverUrl, config.wsEndpoint, config.workspace]);
   useEffect(() => { questionClientRef.current?.setSession(questionSessionId); }, [questionSessionId]);
 
-  const [homeRoute, setHomeRoute] = useState<{server:string; main:string; sessions:string[]} | null>(null);
+  const [homeRoute, setHomeRoute] = useState<(MainRoute & {server:string}) | null>(null);
+  const [refreshingMain, setRefreshingMain] = useState(false);
+  const [confirmMain, setConfirmMain] = useState<string | null>(null);
+  const refreshLock = useRef(false);
   const route = config.mode === 'dsh-bridge' && homeRoute?.server === config.serverUrl ? homeRoute : null;
   useEffect(() => {
     if (config.mode !== 'dsh-bridge' || !config.serverUrl) return;
     const controller = new AbortController();
     void callDshHttpUnary(config, 'xiaojing/route', {}, controller.signal, 6000).then(raw => {
-      const data = raw as { main?: string; sessions?: string[] };
-      if (!controller.signal.aborted && data?.main && Array.isArray(data.sessions)
-          && data.sessions.includes(data.main) && data.sessions.every(id => typeof id === 'string' && /^session-[a-f0-9-]{36}$/.test(id))) {
-        setHomeRoute({server:config.serverUrl, main:data.main, sessions:data.sessions});
-      }
+      const data = parseMainRoute(raw);
+      if (!controller.signal.aborted) setHomeRoute({ ...data, server:config.serverUrl });
     }).catch(() => { if (!controller.signal.aborted) setHomeRoute(null); });
     return () => controller.abort();
-  }, [config.mode, config.serverUrl, config.token, drawerOpen, activeSession.remoteSessionId]);
+  }, [config.mode, config.serverUrl, config.token, drawerOpen, activeSession.remoteSessionId, refreshingMain]);
+  useEffect(() => setConfirmMain(null), [drawerOpen, config.serverUrl, activeSession.id, activeTab]);
 
   useEffect(() => {
     if (activeSession.id !== activeSessionId) {
@@ -1444,6 +1447,35 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
       }
     }
     return true;
+  };
+
+  const refreshBusy = isStreaming || isLoadingHistory || !!stoppingSessionId || !!liveFollowingSessionId;
+  const latestRefresh = useRef({ config, activeId: activeSession.id, refreshBusy, handleBindSessionId });
+  latestRefresh.current = { config, activeId: activeSession.id, refreshBusy, handleBindSessionId };
+  const handleRefreshMain = async () => {
+    if (!route?.mobileRefresh || confirmMain !== route.main || refreshLock.current || refreshBusy) return;
+    setConfirmMain(null);
+    refreshLock.current = true;
+    setRefreshingMain(true);
+    try {
+      const next = await refreshMain(route, crypto.randomUUID(), (endpoint, args) =>
+        callDshHttpUnary(config, endpoint, args, undefined, 6000));
+      const latest = latestRefresh.current;
+      if (latest.config.serverUrl !== config.serverUrl || latest.config.mode !== config.mode) return;
+      setHomeRoute({ ...next, server: config.serverUrl });
+      if (latest.refreshBusy || latest.activeId !== activeSession.id) {
+        showToast('已刷新，可从菜单进入新主会话');
+      } else if (await latest.handleBindSessionId(next.main)) {
+        showToast('已刷新主会话，旧对话仍可查看');
+      } else {
+        showToast('已交接，请从菜单打开新主会话');
+      }
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '请重新打开菜单确认主会话');
+    } finally {
+      refreshLock.current = false;
+      setRefreshingMain(false);
+    }
   };
 
   const handleRenameSession = (sessionId: string, nextTitle: string) => {
@@ -2544,6 +2576,19 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
       conversations={route && <nav aria-label="会话">
         <button type="button" className="relay-menu-row" aria-current={activeTab==='chat' && activeSession.remoteSessionId===route.main?'page':undefined}
           onClick={()=>void handleBindSessionId(route.main)}>小鲸 · 主会话</button>
+        {route.mobileRefresh && (confirmMain === route.main ?
+          <div className="px-3 py-2 text-sm" role="group" aria-label="确认刷新主会话">
+            <p>新建主会话并带上近期摘要和日程。旧对话会保留。</p>
+            <div className="flex justify-end gap-5">
+              <button type="button" className="py-3" onClick={()=>setConfirmMain(null)}>取消</button>
+              <button type="button" className="py-3 font-semibold" disabled={refreshBusy} onClick={()=>void handleRefreshMain()}>确认刷新</button>
+            </div>
+          </div> :
+          <button type="button" className="relay-menu-row disabled:opacity-50" disabled={refreshBusy || refreshingMain}
+            onClick={()=>setConfirmMain(route.main)}>
+            <RefreshCw aria-hidden className={refreshingMain ? 'animate-spin' : ''}/>
+            <span aria-live="polite">{refreshingMain ? '正在交接…' : '刷新主会话'}</span>
+          </button>)}
         <button type="button" className="relay-menu-row" disabled={isStreaming || isLoadingHistory || !!stoppingSessionId}
           onClick={handleNewSession}>＋ 新建会话</button>
         {route.sessions.filter(id=>id!==route.main).map(id=>{
@@ -2551,7 +2596,7 @@ export default function App({ initialTab = 'chat' }: { initialTab?: TabKey } = {
           return <button key={id} type="button" className="relay-menu-row"
             aria-current={activeTab==='chat' && activeSession.remoteSessionId===id?'page':undefined}
             onClick={()=>void handleBindSessionId(id)}>
-            <span className="truncate">{title && !title.startsWith('会话 session-') ? title : '项目 '+id.slice(8,16)}</span>
+            <span className="truncate">{id===route.previous ? '上次主会话' : title && !title.startsWith('会话 session-') ? title : '项目 '+id.slice(8,16)}</span>
           </button>;
         })}
       </nav>}
